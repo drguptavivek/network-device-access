@@ -46,7 +46,8 @@ The gateway does not discover, model, correlate or report on anything. That is t
 | Generic SSH / HTTPS    | Paramiko                  |                    | Bearer token or Basic auth              |             |
 
 VMware devices can also enable **govc**, VMware's vSphere CLI, run by the gateway (see [govc](#govc)), and
-Proxmox devices **pvesh**, Proxmox's API shell, run on the node over SSH (see [pvesh](#pvesh-proxmox)).
+Proxmox devices **pvesh**, Proxmox's API shell: over the API with an API token (nothing to install on the
+nodes), or on the node over SSH (see [pvesh](#pvesh-proxmox)).
 
 One device record can enable several access methods (e.g. vCenter with HTTPS API + vSphere SDK + SSH);
 they share one set of credentials. Register a second record if a method needs different credentials.
@@ -166,22 +167,37 @@ Install govc on the gateway host: download it from the
 
 ## pvesh (Proxmox)
 
-With **pvesh (Proxmox CLI, over SSH)** ticked on a Proxmox device, agents get a **pvesh console**
+With **pvesh** ticked on a Proxmox device, agents get a **pvesh console**
 (`pvesh pve1> `) that works like the govc console: Live sessions, the browser terminal, `cgw term pve1 --pvesh`,
 hand-off links and transcripts. One-off commands: `cgw pvesh pve1 get /cluster/resources --output-format json`,
 or `/execute` with `"protocol": "pvesh"`.
 
-pvesh only runs on a Proxmox node, normally as root, so the gateway logs in to the node with the device's
-SSH settings (port, credentials, pinned host key) and runs `/usr/bin/pvesh ARGS` there. Every argument is
-shell-quoted, so what the agent types can never become a shell command. Each command gets its own terminal
-on the node, so Ctrl-C and timeouts really stop it.
+The console runs one of two ways:
+
+* **With an API token (recommended).** If the device has an **API token**, the gateway makes the API calls
+  itself, over HTTPS to the device's base URL (default `https://HOST:8006`): `get`/`ls` → GET, `set` → PUT,
+  `create` → POST, `delete` → DELETE, with `--name value` options as parameters. Nothing is installed or
+  configured on the nodes, and no SSH login is needed. Output is JSON; `usage` (which reads pvesh's own
+  schema) is not available.
+* **Over SSH (no token).** pvesh only runs on a Proxmox node, normally as root, so the gateway logs in with
+  the device's SSH settings (port, credentials, pinned host key) and runs `/usr/bin/pvesh ARGS` there. Every
+  argument is shell-quoted, so what the agent types can never become a shell command. Each command gets its
+  own terminal on the node, so Ctrl-C and timeouts really stop it.
 
 * **Read-only by default**: `get`, `ls`, `usage`, `help`. With **allow changes**, also `set`, `create` and
   `delete` (start/stop VMs, snapshots, config, …).
 * **Never available**: `/access/ticket`, `/access/password`, creating API tokens, two-factor settings, the
   console proxies (`termproxy`, `vncproxy`, `spiceproxy`, `vncwebsocket`, `mtunnel`) and `/nodes/{node}/execute`.
 
-**Account on the node.** As `root`, the gateway runs pvesh directly. For any other user it runs
+**An API token** (Datacenter → Permissions → API Tokens, in the Proxmox web UI). Use a dedicated user
+(e.g. `gateway@pve`) with the token's **Privilege Separation** ticked, and give the *token* the role it
+needs on `/`: **PVEAuditor** for read-only agents, or more (e.g. **PVEVMUser**, **PVEVMAdmin**) where they
+may change things. Store the whole token in the device's **API token** field as
+`USER@REALM!TOKENID=SECRET`, e.g. `gateway@pve!agents=0f3c9b2a-…`. Proxmox then enforces the role on every
+call, as well as the gateway's own read-only/allow-changes policy. A timed-out `set`/`create`/`delete` may
+still be carried out by Proxmox: the request has already been sent.
+
+**Account on the node (SSH).** As `root`, the gateway runs pvesh directly. For any other user it runs
 `sudo -n /usr/bin/pvesh …`, which lets the node enforce its own limit as well. For a read-only agent
 account (install `sudo` first; Proxmox doesn't ship it):
 
@@ -254,7 +270,9 @@ Besides the unit tests (with mocked devices), the gateway has been run end to en
 * **FakeNOS** Cisco IOS and Arista EOS (SSH CLI, `enable`, Genie parsing);
 * OpenStack **sushy-tools** as a Redfish BMC;
 * pvesh over real SSH with `sudo -n` and a read-only sudoers rule, using a stand-in `pvesh` that reports what it
-  was asked (no Proxmox emulator exists; the API paths and policy follow the Proxmox API reference).
+  was asked, and pvesh over the API with a token, against a stand-in HTTPS API on port 8006 with a
+  self-signed certificate (no Proxmox emulator exists; the API paths and policy follow the Proxmox API
+  reference).
 
 [lab/](lab/README.md) has scripts that start these emulators and register them, so you can try the
 gateway (or a home lab setup) without real hardware, and a test of awkward commands: quotes, `$`, `:`,

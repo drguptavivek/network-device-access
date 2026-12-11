@@ -240,25 +240,31 @@ class RedfishClient:
         return [key] if isinstance(key, str) and key else []
 
 
+def proxmox_api(device: dict, secrets: dict, verify: bool, timeout: float):
+    """A proxmoxer client for the device: API token (user@realm!tokenid=secret) if stored, else
+    username/password (a ticket). Also used by the pvesh console."""
+    from proxmoxer import ProxmoxAPI
+
+    parts = urlsplit(device["base_url"])
+    kwargs = dict(host=parts.hostname, port=parts.port or 8006, verify_ssl=verify, timeout=int(timeout))
+    token = secrets.get("api_token")
+    if token:
+        match = re.fullmatch(r"([^!]+)!([^=]+)=(.+)", token)
+        if not match:
+            raise ApiAuthError("Proxmox API token must look like user@realm!tokenid=secret")
+        kwargs.update(user=match[1], token_name=match[2], token_value=match[3])
+    else:
+        _need(device, secrets, "username", "password")
+        kwargs.update(user=device["username"], password=secrets["password"])
+    return ProxmoxAPI(**kwargs)
+
+
 class ProxmoxClient:
     """proxmoxer: API token (user@realm!tokenid=secret) or username/password ticket."""
 
     def __init__(self, device: dict, secrets: dict, verify: bool, timeout: float, max_bytes: int, **_):
-        from proxmoxer import ProxmoxAPI
-
-        parts = urlsplit(device["base_url"])
-        kwargs = dict(host=parts.hostname, port=parts.port or 8006, verify_ssl=verify, timeout=int(timeout))
-        token = secrets.get("api_token")
-        if token:
-            match = re.fullmatch(r"([^!]+)!([^=]+)=(.+)", token)
-            if not match:
-                raise ApiAuthError("Proxmox API token must look like user@realm!tokenid=secret")
-            kwargs.update(user=match[1], token_name=match[2], token_value=match[3])
-        else:
-            _need(device, secrets, "username", "password")
-            kwargs.update(user=device["username"], password=secrets["password"])
         self.device, self.max_bytes = device, max_bytes
-        self.api = ProxmoxAPI(**kwargs)
+        self.api = proxmox_api(device, secrets, verify, timeout)
 
     def get(self, method: str, url: httpx.URL, params: dict, timeout: float) -> dict:
         from proxmoxer.core import ResourceException

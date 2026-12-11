@@ -185,8 +185,9 @@ without `govc`, quoted as in a shell (`'my vm'`); nothing is expanded. Prefer `-
 
 ### pvesh (Proxmox)
 
-Proxmox devices with `pvesh` in `protocols` run Proxmox's API shell on the node for you. The paths are
-the Proxmox API's (<https://pve.proxmox.com/pve-docs/api-viewer/>).
+Proxmox devices with `pvesh` in `protocols` run Proxmox's API shell commands for you: as API calls with a
+token, or on the node over SSH. The paths are the Proxmox API's
+(<https://pve.proxmox.com/pve-docs/api-viewer/>); options are `--name value`.
 
 ```bash
 cgw pvesh pve1 get /cluster/resources --type vm --output-format json
@@ -201,7 +202,10 @@ Over HTTP: `/execute` with `{"protocol": "pvesh", "command": "get /nodes --outpu
 
 * `get`, `ls`, `usage` and `help` always run. `set`, `create` and `delete` need `changes_allowed: true` in
   `GET /api/devices/{id}`; even then, ask the user before changing anything they didn't ask you to change.
-* `sudo: a password is required` in the output means the node itself doesn't let the gateway's account run
+* The console's first line says how it runs (`API token` or `over SSH`). Over the API, output is always
+  JSON and `usage` is not available (use the API viewer). `HTTP 403: Permission check failed` means the
+  token's Proxmox role doesn't allow that call: report it, don't retry.
+* `sudo: a password is required` in the output (SSH) means the node itself doesn't let the gateway's account run
   that pvesh command. That is the node's policy: report it, don't retry.
 * Never available: login tickets, passwords, API tokens, two-factor settings, console proxies and
   `/nodes/{node}/execute` (`error_type: "refused"`).
@@ -365,7 +369,7 @@ on the host. ESXCLI can return JSON with `--formatter=json`:
 
 * `/cluster/status`, `/cluster/resources`, `/nodes`, `/nodes/{node}/qemu`, `/nodes/{node}/lxc`,
   `/nodes/{node}/storage`, `/nodes/{node}/network`, `/cluster/backup`, `/nodes/{node}/tasks`
-* With `pvesh`, the same paths through Proxmox's own CLI on the node: see [pvesh (Proxmox)](#pvesh-proxmox).
+* With `pvesh`, the same paths as `get`/`ls` commands: see [pvesh (Proxmox)](#pvesh-proxmox).
 * Over plain `ssh`, `pvesh` usually fails (it needs root); use the `pvesh` method instead.
 
 **HPE iLO, Dell iDRAC, other Redfish BMCs**: `https` (Redfish).

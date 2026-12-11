@@ -28,6 +28,7 @@ class RunResult:
     truncated: bool = False
     timed_out: bool = False
     interrupted: bool = False
+    error: str | None = None  # set (for the audit log) when the tool could not be run at all
 
 
 class Runner(Protocol):
@@ -101,7 +102,12 @@ class Console:
                 self._write(f"refused: {exc}\r\n")
                 self.audit(parse_safe(line, self.tool), None, str(exc))
                 return parse_safe(line, self.tool), None, str(exc)
-            result = self.runner.run(args, timeout, on_output=self._write)
+            try:
+                result = self.runner.run(args, timeout, on_output=self._write)
+            except Exception as exc:  # e.g. connection or login failure: shown, logged, then classified
+                self._write(f"error: {type(exc).__name__}: {exc}\r\n")
+                self.audit(args, RunResult(None, "", error=type(exc).__name__), None)
+                raise
             if result.output and not result.output.endswith("\n"):
                 self._write("\r\n")
             if result.timed_out:
@@ -192,6 +198,8 @@ class Console:
     def _run_typed(self, line: str) -> None:
         try:
             self.run_line(line, self.max_timeout)
+        except Exception:  # noqa: BLE001 - already shown in the terminal and logged
+            pass
         finally:
             self._prompt()
 
@@ -216,7 +224,7 @@ class ConsoleSessions:
     def check(self, args: list[str], allow_changes: bool) -> object:
         raise NotImplementedError
 
-    def target(self, device: dict) -> str:
+    def target(self, device: dict, secrets: dict) -> str:
         return device["host"]
 
     def _connect(self, device: dict, secrets: dict, owner: str, actor: str):
@@ -229,7 +237,7 @@ class ConsoleSessions:
 
         def connect(transcript):
             return Console(device, self.tool, self.make_runner(device, secrets), transcript, check=self.check,
-                           help_text=self.HELP, target=self.target(device),
+                           help_text=self.HELP, target=self.target(device, secrets),
                            allow_changes=bool(device.get("allow_changes")), max_timeout=self.max_timeout,
                            audit=audit)
         return key, connect
@@ -271,6 +279,9 @@ class ConsoleSessions:
                               mode=tool)
         try:
             _args, result, refusal = session.conn.execute(command, min(timeout, self.max_timeout))
+        except Exception as exc:  # noqa: BLE001 - e.g. the token was rejected, the node is unreachable
+            return ExecResult(False, "", scrub_output(f"{type(exc).__name__}: {exc}", secrets), _classify(exc),
+                              mode=tool)
         finally:
             self.pool.release(session)
         if refusal:

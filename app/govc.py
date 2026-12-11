@@ -203,7 +203,7 @@ class GovcSessions(ConsoleSessions):
     def check(self, args: list[str], allow_changes: bool) -> str:
         return check(args, allow_changes)
 
-    def target(self, device: dict) -> str:
+    def target(self, device: dict, secrets: dict) -> str:
         return device["base_url"]
 
     def test(self, device: dict, secrets: dict) -> tuple[bool, str]:

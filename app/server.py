@@ -116,7 +116,8 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
 
     ssh = SSHExecutor(settings.data_dir, settings.max_output_bytes, pool, pin_host_key)
     def console_audit(actor, device_id, tool, args, result, refusal, secrets) -> None:
-        error = ("refused" if refusal else None if result is None else "timeout" if result.timed_out
+        error = ("refused" if refusal else None if result is None else result.error if result.error
+                 else "timeout" if result.timed_out
                  else "interrupted" if result.interrupted else "nonzero_exit" if result.exit_code else None)
         db.audit(actor=actor, action=f"{tool}.execute", device_id=device_id, success=error is None,
                  detail=redact(shlex.join(args), secrets)[:500], error=error)
@@ -124,7 +125,8 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
     limits = dict(max_bytes=settings.max_output_bytes, max_timeout=settings.max_timeout, audit=console_audit)
     consoles = {  # command consoles (see console.py), by protocol
         "govc": GovcSessions(pool, binary=settings.govc_path, verify_tls=settings.verify_tls, **limits),
-        "pvesh": PveshSessions(pool, connect=lambda d, s: ssh._paramiko_connect(d, s, 30), **limits),
+        "pvesh": PveshSessions(pool, connect=lambda d, s: ssh._paramiko_connect(d, s, 30),
+                               verify_tls=settings.verify_tls, **limits),
     }
     http = HttpGateway(settings.max_output_bytes, verify_tls=settings.verify_tls, transport=http_transport)
     vsphere = VSphereGateway(settings.max_output_bytes, verify_tls=settings.verify_tls)

@@ -194,3 +194,127 @@ def test_pvesh_console_terminal_and_test_button(client, pve, admin):
     r = client.post("/admin/devices/pve1/test", data={"csrf": admin}, headers={"HX-Request": "true"})
     assert "Proxmox VE 8.3.2" in r.text and "read-only" in r.text
     assert "pvesh" in client.get("/admin/devices").text
+
+
+# --- the API backend (device has an API token: no SSH, nothing on the node) ------------------------
+
+API_CALLS: list[tuple[str, str, str, str]] = []  # (method, url, body, Authorization header)
+GOOD_TOKEN = "root@pam!agent=0f3c9b2a-1111-2222-3333-444455556666"
+
+
+@pytest.fixture
+def pve_api(client, admin, monkeypatch):
+    """Proxmox's API behind the real proxmoxer client: requests' transport is replaced."""
+    import requests
+    from requests.adapters import HTTPAdapter
+
+    API_CALLS.clear()
+
+    def send(self, request, **kw):
+        auth = request.headers.get("Authorization", "")
+        body = request.body.decode() if isinstance(request.body, bytes) else (request.body or "")
+        API_CALLS.append((request.method, request.url, body, auth))
+        path = request.url.split("/api2/json", 1)[1]
+        status, payload = 200, None
+        if auth != f"PVEAPIToken={GOOD_TOKEN}":
+            status, payload = 401, {"data": None}
+        elif path == "/version":
+            payload = {"data": {"version": "8.3.2", "release": "8.3"}}
+        elif path in ("/nodes", "/nodes/"):
+            payload = {"data": [{"node": "pve1", "status": "online"}, {"node": "pve2", "status": "offline"}]}
+        elif path.startswith("/cluster/resources"):
+            payload = {"data": [{"vmid": 100, "name": "web01", "type": "qemu"}]}
+        elif path == "/cluster/log":
+            payload = {"data": [{"msg": f"token {GOOD_TOKEN} used"}]}
+        elif path == "/cluster/tasks":
+            time.sleep(3)
+            payload = {"data": []}
+        elif request.method in ("PUT", "POST", "DELETE"):
+            payload = {"data": "UPID:pve1:0001:task:100:root@pam!agent:"}
+        else:
+            status, payload = 400, {"data": None, "errors": {"node": "invalid format - value does not look valid"}}
+        resp = requests.Response()
+        resp.status_code, resp.request, resp.url = status, request, request.url
+        resp.reason = "Bad Request" if status == 400 else ("Unauthorized" if status == 401 else "OK")
+        resp._content = json.dumps(payload).encode()
+        resp.headers["Content-Type"] = "application/json"
+        return resp
+
+    monkeypatch.setattr(HTTPAdapter, "send", send)
+    monkeypatch.setattr(SSHExecutor, "_paramiko_connect",
+                        lambda *a, **k: pytest.fail("the API backend must not use SSH"))
+
+    def add(device_id="pve1", changes=False, token=GOOD_TOKEN):
+        fields = dict(id=device_id, name="Proxmox", host="10.5.0.10", device_type="proxmox", protocols=["pvesh"],
+                      api_token=token)
+        if changes:
+            fields["allow_changes"] = "on"
+        add_device(client, admin, **fields)
+        return new_token(client, admin, name="pve-agent")
+    return add
+
+
+def test_api_options():
+    assert pvesh.api_options(["--type", "vm", "--output-format", "json"]) == ({"type": "vm"}, "json")
+    assert pvesh.api_options(["--memory=4096", "--force", "--noborder", "--delete", "a", "--delete", "b"]) == (
+        {"memory": "4096", "force": "1", "delete": ["a", "b"]}, "text")
+    for bad in (["vm"], ["--output-format", "xml"], ["--a;b", "1"]):
+        with pytest.raises(Refused):
+            pvesh.api_options(bad)
+
+
+def test_pvesh_api_reads(client, pve_api):
+    token = pve_api()
+    detail = client.get("/api/devices/pve1", headers=bearer(token)).json()
+    assert detail["base_url"] == "https://10.5.0.10"  # derived from the host
+    body = run(client, token, "get /version --output-format json")
+    assert body["success"] and json.loads(body["output"])["version"] == "8.3.2"
+    method, url, _, auth = API_CALLS[-1]
+    assert (method, url) == ("GET", "https://10.5.0.10:8006/api2/json/version") and GOOD_TOKEN in auth
+    body = run(client, token, "get /cluster/resources --type vm")
+    assert json.loads(body["output"])[0]["name"] == "web01" and API_CALLS[-1][1].endswith("resources?type=vm")
+    assert run(client, token, "ls /nodes")["output"] == "pve1\npve2\n"
+    log = run(client, token, "get /cluster/log")  # output never shows the stored token
+    assert "0f3c9b2a" not in log["output"] and "********" in log["output"]
+    bad = run(client, token, "get /nodes/nope/status")
+    assert bad["error_type"] == "nonzero_exit" and "HTTP 400" in bad["output"] and "invalid format" in bad["output"]
+    assert run(client, token, "usage /nodes")["error_type"] == "nonzero_exit"
+    start = time.monotonic()
+    slow = run(client, token, "get /cluster/tasks", timeout=1)
+    assert slow["error_type"] == "timeout" and time.monotonic() - start < 3
+    assert "0f3c9b2a" not in client.get("/admin/audit").text
+
+
+def test_pvesh_api_changes_policy_and_bad_token(client, pve_api, admin):
+    token = pve_api()
+    assert run(client, token, "set /nodes/pve1/qemu/100/config --memory 4096")["error_type"] == "refused"
+    assert not any(m != "GET" for m, *_ in API_CALLS)
+    token2 = pve_api(device_id="pve2", changes=True)
+    body = run(client, token2, "set /nodes/pve2/qemu/100/config --memory 4096", device="pve2")
+    assert body["success"] and body["output"].startswith("UPID:")
+    assert API_CALLS[-1][:3] == ("PUT", "https://10.5.0.10:8006/api2/json/nodes/pve2/qemu/100/config", "memory=4096")
+    run(client, token2, "delete /nodes/pve2/qemu/100/snapshot/s1 --force", device="pve2")
+    assert API_CALLS[-1][:2] == ("DELETE", "https://10.5.0.10:8006/api2/json/nodes/pve2/qemu/100/snapshot/s1?force=1")
+    assert run(client, token2, "create /access/users/root@pam/token/x", device="pve2")["error_type"] == "refused"
+    token3 = pve_api(device_id="pve3", token="root@pam!agent=wrong-secret")
+    denied = run(client, token3, "get /version", device="pve3")
+    assert denied["error_type"] == "auth_failed" and "wrong-secret" not in json.dumps(denied)
+
+
+def test_pvesh_api_console_and_test_button(client, pve_api, admin):
+    token = pve_api()
+    with client.websocket_connect("/api/devices/pve1/terminal?protocol=pvesh", headers=bearer(token)) as ws:
+        text = ""
+        for _ in range(300):
+            text += (ws.receive().get("bytes") or b"").decode()
+            if "pvesh pve1> " in text:
+                break
+        assert "https://10.5.0.10, API token" in text
+        ws.send_json({"type": "input", "data": "ls /nodes\r"})
+        for _ in range(300):
+            text += (ws.receive().get("bytes") or b"").decode()
+            if "pve2" in text:
+                break
+        assert "pve1\r\npve2" in text
+    r = client.post("/admin/devices/pve1/test", data={"csrf": admin}, headers={"HX-Request": "true"})
+    assert "pvesh get /version (API token): Proxmox VE 8.3.2" in r.text

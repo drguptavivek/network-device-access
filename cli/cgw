@@ -21,7 +21,7 @@ this tool never sees device credentials.
   cgw link ID                                 print a link the user opens to watch / take over
   cgw govc vc01 vm.info -json web01           run govc (VMware CLI) through the gateway
   cgw term vc01 --govc                        govc console (also: cgw link vc01 --govc)
-  cgw pvesh pve1 get /cluster/resources       run pvesh (Proxmox CLI) on the node through the gateway
+  cgw pvesh pve1 get /cluster/resources       run a pvesh command (Proxmox API) through the gateway
   cgw term pve1 --pvesh                       pvesh console (also: cgw link pve1 --pvesh)
 
 Exit status: 0 on success; for `exec`, the command's exit code (or 1 if it failed); 2 for usage

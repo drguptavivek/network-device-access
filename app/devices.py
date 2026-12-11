@@ -51,7 +51,7 @@ DEVICE_TYPES: dict[str, DeviceType] = {
 }
 
 PROTOCOL_LABELS = {"ssh": "SSH", "winrm": "WinRM (PowerShell)", "https": "HTTPS API", "vsphere": "vSphere SDK",
-                   "govc": "govc (VMware CLI)", "pvesh": "pvesh (Proxmox CLI, over SSH)"}
+                   "govc": "govc (VMware CLI)", "pvesh": "pvesh (Proxmox API shell: API token, or SSH)"}
 CONSOLE_PROTOCOLS = ("govc", "pvesh")  # command consoles; "allow changes" applies to these
 
 COMMON_PLATFORMS = [
@@ -135,7 +135,7 @@ def validate_device(form: dict, *, existing: dict | None = None) -> dict:
     data["username"] = (form.get("username") or "").strip() or None
 
     base_url = (form.get("base_url") or "").strip().rstrip("/") or None
-    if {"https", "vsphere", "govc"} & set(protocols):
+    if {"https", "vsphere", "govc", "pvesh"} & set(protocols):
         if not base_url:
             base_url = f"https://{data['host']}"
         parts = urlsplit(base_url)

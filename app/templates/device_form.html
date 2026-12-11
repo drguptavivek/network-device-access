@@ -28,7 +28,7 @@
   </fieldset>
 
   <fieldset>
-    <legend>SSH <small>(also used by pvesh)</small></legend>
+    <legend>SSH <small>(also used by pvesh when the device has no API token)</small></legend>
     <label>Port <input name="port" type="number" min="1" max="65535" value="{{ device.port or 22 }}"></label>
     <label>Netmiko platform <input name="platform" list="platforms" value="{{ device.platform or '' }}" placeholder="blank = plain SSH (Paramiko)"></label>
     <datalist id="platforms">{% for p in platforms %}<option value="{{ p }}">{% endfor %}</datalist>
