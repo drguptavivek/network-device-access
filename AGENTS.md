@@ -85,13 +85,28 @@ login banner, prompts, echoed commands, output and answered questions.
 
 ```json
 {"device_id": "core-sw-01", "sessions": [
-  {"mode": "cli", "open": true, "opened_at": "2026-12-11T09:14:02+00:00", "closed_at": null,
+  {"mode": "cli", "open": true, "waiting_at_prompt": false, "opened_at": "2026-12-11T09:14:02+00:00", "closed_at": null,
    "transcript": "### ... session opened: core-sw-01 (10.0.0.1:22), mode cli\ncore-sw-01# show vlan\n..."}]}
 ```
 
 Use it to see where an interactive session stands, such as which prompt it's waiting at, or to review
 what you've run. Exec-mode sessions are shown as `$ command`, output, `[exit N]`. Stored credentials
 are masked. Other agents' sessions are never visible.
+
+### When a prompt needs a secret you don't have
+
+Some steps ask for something only a person should type: an `enable` password, a sudo password, an MFA
+code. Don't guess, and don't ask the user to paste it to you. Instead:
+
+1. Run the command with `expect` set to the prompt, e.g. `{"command": "enable", "expect": "Password:"}`.
+   Your session now waits at that prompt (`waiting_at_prompt: true` in `/session`).
+2. Ask the user to answer it in the gateway console: **Live sessions → Join → Answer with a secret**
+   at `http://127.0.0.1:8000/admin/sessions`. Name the device and say what the prompt is for.
+3. Poll `GET /api/devices/{id}/session` every few seconds until `waiting_at_prompt` is false, then
+   read the result in the transcript and continue with `/execute` in the same session.
+
+You never see the secret: it is masked in transcripts and logs even if the device echoes it. The user
+can also type ordinary commands into your session; you will see those in the transcript.
 
 ### `/request`
 

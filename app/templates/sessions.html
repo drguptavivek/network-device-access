@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block title %}Live sessions · Credential Gateway{% endblock %}
+{% block content %}
+<h1>Live sessions</h1>
+<p class="hint">SSH sessions agents currently hold open. Join one to watch it live or type into it,
+   for example to enter a password the agent must not know.</p>
+{% if not rows %}<p>No open sessions.</p>{% else %}
+<table>
+  <thead><tr><th>Device</th><th>Agent</th><th>Mode</th><th>Opened (UTC)</th><th>Idle</th><th>State</th><th></th></tr></thead>
+  <tbody>
+  {% for r in rows %}
+  <tr>
+    <td><code>{{ r.device_id }}</code></td><td>{{ r.agent }} <small>({{ r.owner }})</small></td><td>{{ r.mode }}</td>
+    <td>{{ r.opened_at[:19].replace('T', ' ') }}</td><td>{{ r.idle }} s</td>
+    <td>{% if r.waiting %}<span class="warn">waiting at a prompt</span>{% elif r.busy %}running a command{% else %}idle{% endif %}</td>
+    <td>{% if r.mode != 'exec' %}<a class="button small" href="/admin/sessions/{{ r.sid }}">Join</a>{% else %}<small>no terminal</small>{% endif %}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+{% endblock %}

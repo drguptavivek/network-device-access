@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}{{ key[1] }} · live session · Credential Gateway{% endblock %}
+{% block content %}
+<div class="bar">
+  <h1>Live session: <code>{{ key[1] }}</code></h1>
+  <form method="post" action="/admin/sessions/{{ sid }}/close" hx-confirm="Close this session? The agent will get a fresh one next time.">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><button class="small danger">Close session</button>
+  </form>
+</div>
+<p>Agent <strong>{{ agent }}</strong> <small>({{ key[0] }})</small> · mode {{ key[2] }} · opened {{ s.opened_at[:19].replace('T', ' ') }} UTC</p>
+<div hx-get="/admin/sessions/{{ sid }}/transcript" hx-trigger="every 2s" hx-swap="innerHTML">
+  <pre class="terminal" id="term">{{ transcript }}</pre>
+</div>
+<div class="grid2">
+  <form hx-post="/admin/sessions/{{ sid }}/input" hx-target="#sent" autocomplete="off">
+    <label>Type a line into the session (visible to the agent)
+      <input id="line-input" name="line" placeholder="e.g. show running-config" autocomplete="off"></label>
+    <button>Send</button>
+  </form>
+  <form hx-post="/admin/sessions/{{ sid }}/input" hx-target="#sent" autocomplete="off">
+    <label>Answer with a secret (hidden from the agent, the transcript and the audit log)
+      <input id="secret-input" type="password" name="secret" autocomplete="new-password" placeholder="password, enable secret, MFA code"></label>
+    <button>Send secret</button>
+  </form>
+</div>
+<div id="sent"></div>
+<p class="hint">The agent continues by itself; it sees the result in its next command or in its session view.</p>
+{% endblock %}

@@ -37,3 +37,4 @@ ul.results { margin:0; padding-left:1.2rem; }
 table.audit td { font-size:12.5px; } table.audit tr.fail td { background:#fff5f4; }
 code { font-family:ui-monospace, monospace; font-size:12.5px; }
 pre.terminal { background:#10161d; color:#d6e2ee; padding:1rem; border-radius:6px; overflow:auto; max-height:75vh; font-size:12.5px; white-space:pre-wrap; }
+.grid2 { display:grid; grid-template-columns:1fr 1fr; gap:1rem; margin-top:1rem; } .grid2 form { background:#fff; border:1px solid var(--line); border-radius:6px; padding:.75rem 1rem; }

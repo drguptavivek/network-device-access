@@ -13,6 +13,7 @@ import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from fastapi.templating import Jinja2Templates
 from typing import Literal
 
@@ -86,13 +87,16 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
     settings = settings or Settings.from_env()
     db = Database(settings.db_path)
     vault = Vault(settings, db)
+    def masked(session, device: dict | None, text: str) -> str:
+        """Mask stored credentials and anything the administrator typed as hidden input."""
+        secrets = load_secrets(vault.key(), device) if device and vault.unlocked else {}
+        secrets.update({f"human{i}": v for i, v in enumerate(session.human_secrets)})
+        return redact_output(text, secrets)
+
     def save_transcript(key: tuple, session) -> None:
         """Called whenever an SSH session closes (idle, reset, revoke, lock, error)."""
         owner, device_id, mode = key
-        device = db.get_device(device_id)
-        text = session.transcript.raw_text()  # stored raw; tidied only for display
-        if device and vault.unlocked:
-            text = redact_output(text, load_secrets(vault.key(), device))
+        text = masked(session, db.get_device(device_id), session.transcript.raw_text())  # raw; tidied on display
         tid = db.save_transcript(owner, device_id, mode, session.opened_at, text)
         db.audit(actor=f"token:{owner}", action="ssh.session.closed", device_id=device_id, success=True,
                  detail=str(tid))
@@ -229,10 +233,9 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
         """The agent's SSH session(s) to this device as the terminal shows them: live ones first,
         then the most recent closed ones."""
         device = device_for(token, device_id, "ssh")
-        secrets = secrets_for(device)
         sessions = [
             {"mode": key[2], "open": True, "opened_at": s.opened_at, "closed_at": None,
-             "transcript": redact_output(s.transcript.text(), secrets)}
+             "waiting_at_prompt": s.at_custom_prompt, "transcript": masked(s, device, s.transcript.text())}
             for key, s in pool.sessions_for(token.id, device_id)
         ]
         sessions += [
@@ -490,6 +493,66 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
         pool.drop_where(lambda key: key[0] == token_id)  # close that agent's SSH sessions now
         db.audit(actor="admin", action="token.revoke", detail=token_id, success=ok)
         return RedirectResponse("/admin/tokens", status_code=303)
+
+    # --- live sessions (administrator joins an agent's session) ----------------------------------
+    def live_session(sid: str):
+        found = pool.find(sid)
+        if not found:
+            raise HTTPException(404, "Session is no longer open")
+        return found
+
+    @app.get("/admin/sessions", response_class=HTMLResponse)
+    def sessions_page(request: Request, _s=Depends(admin)):
+        names = {t.id: t.name for t in vault.list_tokens()}
+        now = time.monotonic()
+        rows = [{"sid": s.sid, "owner": k[0], "agent": names.get(k[0], "?"), "device_id": k[1], "mode": k[2],
+                 "opened_at": s.opened_at, "idle": int(now - s.last_used), "waiting": s.at_custom_prompt,
+                 "busy": s.lock.locked()} for k, s in pool.all()]
+        return page(request, "sessions.html", rows=sorted(rows, key=lambda r: r["idle"]))
+
+    @app.get("/admin/sessions/{sid}", response_class=HTMLResponse)
+    def session_page(request: Request, sid: str, _s=Depends(admin)):
+        key, s = live_session(sid)
+        names = {t.id: t.name for t in vault.list_tokens()}
+        return page(request, "session_live.html", sid=sid, key=key, s=s, agent=names.get(key[0], "?"),
+                    transcript=masked(s, db.get_device(key[1]), s.transcript.text()))
+
+    @app.get("/admin/sessions/{sid}/transcript", response_class=HTMLResponse)
+    def session_transcript_partial(sid: str, _s=Depends(admin)):
+        found = pool.find(sid)
+        if not found:
+            return HTMLResponse('<pre class="terminal">Session closed. Its transcript is in the audit log.</pre>',
+                                headers={"HX-Trigger": "session-closed"})
+        key, s = found
+        from html import escape
+        text = masked(s, db.get_device(key[1]), s.transcript.text())
+        return HTMLResponse(f'<pre class="terminal" id="term">{escape(text)}</pre>')
+
+    @app.post("/admin/sessions/{sid}/input", response_class=HTMLResponse)
+    async def session_input(request: Request, sid: str, _s=Depends(admin)):
+        key, s = live_session(sid)
+        form = await request.form()
+        hidden = "secret" in form
+        line = str(form.get("secret") if hidden else form.get("line", ""))
+        try:
+            await run_in_threadpool(ssh.human_input, s, line, hidden)
+        except (ValueError, TimeoutError) as exc:
+            return HTMLResponse(f'<p class="fail">{exc}</p>')
+        db.audit(actor="admin", action="ssh.session.admin_input", device_id=key[1], success=True,
+                 detail="(hidden input)" if hidden else redact(line, {}))
+        # Clear both inputs (out-of-band swap; no client-side script needed).
+        return HTMLResponse(
+            '<p class="ok">Sent.</p>'
+            '<input id="line-input" name="line" placeholder="e.g. show running-config" autocomplete="off"'
+            ' hx-swap-oob="true">'
+            '<input id="secret-input" type="password" name="secret" autocomplete="new-password"'
+            ' placeholder="password, enable secret, MFA code" hx-swap-oob="true">')
+
+    @app.post("/admin/sessions/{sid}/close")
+    def session_close(sid: str, _s=Depends(admin)):
+        key, _ = live_session(sid)
+        pool.drop(key)
+        return RedirectResponse("/admin/sessions", status_code=303)
 
     @app.get("/admin/transcripts/{transcript_id}", response_class=HTMLResponse)
     def transcript_page(request: Request, transcript_id: int, _s=Depends(admin)):

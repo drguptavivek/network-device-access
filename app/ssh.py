@@ -15,6 +15,7 @@ import base64
 import io
 import os
 import re
+import secrets as _secrets
 import socket
 import tempfile
 import threading
@@ -115,6 +116,8 @@ class _Session:
     last_used: float = field(default_factory=time.monotonic)
     lock: threading.Lock = field(default_factory=threading.Lock)
     at_custom_prompt: bool = False  # last command stopped at an `expect` prompt awaiting an answer
+    sid: str = field(default_factory=lambda: _secrets.token_hex(6))  # handle for the admin console
+    human_secrets: list[str] = field(default_factory=list)  # hidden input typed by the administrator
 
     def close(self) -> None:
         try:
@@ -216,6 +219,14 @@ class SessionPool:
     def keys(self) -> list[tuple]:
         with self._lock:
             return list(self._sessions)
+
+    def all(self) -> list[tuple[tuple, _Session]]:
+        with self._lock:
+            return list(self._sessions.items())
+
+    def find(self, sid: str) -> tuple[tuple, _Session] | None:
+        with self._lock:
+            return next(((k, s) for k, s in self._sessions.items() if s.sid == sid), None)
 
     def sessions_for(self, owner: str, device_id: str) -> list[tuple[tuple, _Session]]:
         with self._lock:
@@ -349,6 +360,26 @@ class SSHExecutor:
             return ExecResult(True, "Connected and authenticated")
         except Exception as exc:  # noqa: BLE001
             return ExecResult(False, "", scrub_output(f"{type(exc).__name__}: {exc}", secrets), _classify(exc))
+
+    def human_input(self, session: _Session, line: str, hidden: bool, wait: float = 15) -> None:
+        """Type one line into a live CLI/shell session on behalf of the administrator, e.g. a
+        password the agent must never see. Hidden input is masked in every transcript view."""
+        if session.mode == "exec":
+            raise ValueError("This session has no terminal (exec mode); nothing can be typed into it")
+        if not session.lock.acquire(timeout=10):
+            raise TimeoutError("The agent is running a command in this session; try again in a moment")
+        try:
+            if hidden and line:
+                session.human_secrets.append(line)
+            conn = session.conn
+            conn.write_channel(line + conn.RETURN)
+            output = conn.read_channel_timing(last_read=1.5, read_timeout=wait)  # recorded by session_log
+            # Still at a question (another prompt), or back at the normal prompt?
+            tail = output.rstrip().splitlines()[-1] if output.strip() else ""
+            session.at_custom_prompt = not tail.startswith(conn.base_prompt)
+            session.last_used = time.monotonic()
+        finally:
+            session.lock.release()
 
     # --- paramiko: one-shot exec channels on a reused connection -----------------------------
     def _paramiko_connect(self, device: dict, secrets: dict, timeout: int) -> paramiko.SSHClient:

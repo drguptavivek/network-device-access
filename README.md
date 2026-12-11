@@ -80,7 +80,10 @@ To reach the admin UI from your workstation, use an SSH tunnel and keep the gate
    export GATEWAY_TOKEN=cgw_...
    ```
 4. Give those two variables to the agent session together with [AGENTS.md](AGENTS.md).
-5. **Lock** when you are done. This wipes the key from memory, logs out of device sessions and invalidates
+5. **Live sessions** shows every SSH session agents hold open. **Join** one to watch it live or type into
+   it, for example when an agent stops at a password or MFA prompt. Use *Answer with a secret*: the
+   agent never sees what you type, and it is masked in transcripts and the audit log.
+6. **Lock** when you are done. This wipes the key from memory, logs out of device sessions and invalidates
    every token. A restart has the same effect.
 
 ## Registering devices
@@ -119,6 +122,7 @@ Use **read-only accounts** on the devices. That is the main safeguard. The gatew
 | Credential leakage | No API returns secrets. Stored secret values and session tokens are masked as `********` in any output. Audit entries redact `password …`-style text. |
 | Unlock brute force | Exponential back-off after 5 failed attempts |
 | Admin UI | Session cookie (HttpOnly, SameSite=Strict) plus CSRF token, strict CSP, Host-header allow-list, cross-origin POSTs refused |
+| Human in the loop | The administrator can join an agent's live session and answer prompts with hidden input |
 | Session transcripts | Every SSH session is recorded as the terminal showed it (credentials masked), visible to its agent via `/session` and saved on close; the audit log links each one |
 | Destination control | Agents name a registered device, never a host. HTTPS paths cannot leave the registered base URL; redirects are not followed. |
 | SSH host keys | Pinned on first use; a changed key is refused with `host_key_mismatch` |
@@ -132,7 +136,7 @@ could read the process memory or tamper with the database.
 ## Development
 
 ```bash
-uv sync --extra cisco && uv run pytest   # 62 tests; devices and vendor libraries are mocked
+uv sync --extra cisco && uv run pytest   # 64 tests; devices and vendor libraries are mocked
 ```
 
 Code map: `app/server.py` (routes), `app/vault.py` (unlock, tokens), `app/crypto.py`, `app/db.py`,

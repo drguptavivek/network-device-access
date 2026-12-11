@@ -141,6 +141,19 @@ class FakeNetmiko:
 
     def enable(self): self.enabled = True
     def is_alive(self): return not self.disconnected
+    RETURN = "\n"
+    base_prompt = "core-sw-01"
+
+    def write_channel(self, data):  # a careless device that echoes even passwords
+        self.typed = getattr(self, "typed", []) + [data]
+        if self.kwargs.get("session_log") is not None:
+            self.kwargs["session_log"].write(data.encode())
+
+    def read_channel_timing(self, last_read=2.0, read_timeout=120.0):
+        out = "Password accepted\r\ncore-sw-01# "
+        if self.kwargs.get("session_log") is not None:
+            self.kwargs["session_log"].write(out.encode())
+        return out
     def send_command_timing(self, cmd, **kw): self.timing = getattr(self, "timing", []) + [cmd]; return ""
     def set_base_prompt(self): return "gw-shell"
     def disconnect(self): self.disconnected = True
@@ -303,6 +316,52 @@ def test_transcript_cli_shows_terminal_and_is_private(client, admin, monkeypatch
     assert "core-sw-01# show vlan\noutput of show vlan" in text and "core-sw-01# show lldp neighbor-info" in text
     other = new_token(client, admin, name="other")
     assert client.get("/api/devices/core-sw-01/session", headers=bearer(other)).json()["sessions"] == []
+
+
+# --- Administrator joins a live session ---------------------------------------------------------
+
+def test_admin_answers_password_prompt_hidden_from_agent(client, admin, app, monkeypatch):
+    monkeypatch.setattr(netmiko, "ConnectHandler", FakeNetmiko)
+    add_device(client, admin, id="core-sw-01", name="Core", host="10.0.0.1", device_type="aruba_cx",
+               username="ro", password="SwitchPass-123", host_key=HOST_KEY)
+    token = new_token(client, admin, name="vlan-audit")
+    run(client, token, "core-sw-01", command="enable", expect="Password:")
+
+    listing = client.get("/admin/sessions").text
+    assert "core-sw-01" in listing and "vlan-audit" in listing and "waiting at a prompt" in listing
+    sid = next(s.sid for _, s in app.state.ssh.pool.all())
+    page = client.get(f"/admin/sessions/{sid}").text
+    assert "Answer with a secret" in page and "core-sw-01# enable" in page
+
+    r = client.post(f"/admin/sessions/{sid}/input", data={"csrf": admin, "secret": "Hunter2-Enable!"})
+    assert "Sent." in r.text and 'id="secret-input"' in r.text
+    conn = FakeNetmiko.instances[-1]
+    assert conn.typed == ["Hunter2-Enable!\n"]  # really typed into the device session
+    session = next(s for _, s in app.state.ssh.pool.all())
+    assert session.at_custom_prompt is False  # back at the normal prompt
+
+    views = [client.get("/api/devices/core-sw-01/session", headers=bearer(token)).text,
+             client.get(f"/admin/sessions/{sid}/transcript").text]
+    for view in views:
+        assert "Password accepted" in view and "Hunter2-Enable!" not in view
+    audit = client.get("/admin/audit").text
+    assert "ssh.session.admin_input" in audit and "(hidden input)" in audit and "Hunter2-Enable!" not in audit
+
+    client.post(f"/admin/sessions/{sid}/input", data={"csrf": admin, "line": "show clock"})
+    assert conn.typed[-1] == "show clock\n" and "show clock" in client.get("/admin/audit").text
+
+    client.post(f"/admin/sessions/{sid}/close", data={"csrf": admin})
+    assert app.state.ssh.pool.all() == []
+    saved = client.get("/api/devices/core-sw-01/session", headers=bearer(token)).json()["sessions"][0]
+    assert saved["open"] is False and "Hunter2-Enable!" not in saved["transcript"]
+    assert "Hunter2-Enable!" not in client.get("/admin/transcripts/1?raw=1").text
+    assert client.get(f"/admin/sessions/{sid}").status_code == 404
+
+
+def test_live_sessions_admin_only(client, admin, linux, monkeypatch):
+    client.cookies.clear()
+    r = client.get("/admin/sessions", headers=bearer(linux), follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/unlock"
 
 
 # --- Cisco structured parsing (Genie) ----------------------------------------------------------
