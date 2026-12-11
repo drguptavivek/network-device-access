@@ -19,6 +19,8 @@ this tool never sees device credentials.
   cgw term ID --send 'top -bn1 | head' [--idle 2]   type a line, print output until quiet
   cgw term ID --send $'\x03' --no-enter              press Ctrl-C
   cgw link ID                                 print a link the user opens to watch / take over
+  cgw govc vc01 vm.info -json web01           run govc (VMware CLI) through the gateway
+  cgw term vc01 --govc                        govc console (also: cgw link vc01 --govc)
 
 Exit status: 0 on success; for `exec`, the command's exit code (or 1 if it failed); 2 for usage
 or gateway errors.
@@ -125,8 +127,22 @@ def cmd_vsphere(a) -> int:
     return 0 if res["success"] else 1
 
 
+def cmd_govc(a) -> int:
+    import shlex
+    args = a.args[1:] if a.args[:1] == ["--"] else a.args
+    res = api("POST", f"/api/devices/{a.device}/execute",
+              {"protocol": "govc", "command": shlex.join(args), "timeout": a.timeout})
+    if res["output"]:
+        print(res["output"], end="" if res["output"].endswith("\n") else "\n")
+    if not res["success"] and res.get("error"):
+        print(f"cgw: {res['error_type']}: {res['error']}", file=sys.stderr)
+    if res.get("exit_code") is not None:
+        return res["exit_code"]
+    return 0 if res["success"] else 1
+
+
 def cmd_link(a) -> int:
-    res = api("POST", f"/api/devices/{a.device}/handoff")
+    res = api("POST", f"/api/devices/{a.device}/handoff" + ("?protocol=govc" if a.govc else ""))
     if not res["success"]:
         die(f"{res['error_type']}: {res['error']}", 1)
     print(res["terminal_url"])
@@ -145,8 +161,11 @@ async def terminal(a) -> int:
     keys = a.send if a.send is not None else (None if interactive else sys.stdin.read())
     if a.send is not None and not a.no_enter and not keys.endswith(("\n", "\r")):
         keys += "\n"  # --send 'show vlan' presses Enter, like typing it
-    if not interactive:
-        ws_url += "?history=" + ("true" if a.history else "false")
+    query = [] if interactive else ["history=" + ("true" if a.history else "false")]
+    if a.govc:
+        query.append("protocol=govc")
+    if query:
+        ws_url += "?" + "&".join(query)
     try:
         ws = await connect(ws_url, additional_headers={"Authorization": f"Bearer {token}"},
                            max_size=None, open_timeout=60)
@@ -284,8 +303,14 @@ def main(argv=None) -> int:
     s.add_argument("--timeout", type=float, default=60, help="scripted: stop after this many seconds in all")
     s.add_argument("--history", action="store_true", help="scripted: also print the session so far")
     s.add_argument("--raw", action="store_true", help="scripted: keep terminal escape codes")
+    s.add_argument("--govc", action="store_true", help="the device's govc console instead of SSH")
     s = sub.add_parser("link", help="print a browser link for the user to watch or take over the session")
     s.add_argument("device")
+    s.add_argument("--govc", action="store_true", help="link to the govc console instead of SSH")
+    s = sub.add_parser("govc", help="run one govc command (VMware), e.g. cgw govc vc01 vm.info -json web01")
+    s.add_argument("device")
+    s.add_argument("--timeout", type=int, default=60)
+    s.add_argument("args", nargs=argparse.REMAINDER, help="govc command and arguments (without `govc`)")
     a = p.parse_args(argv)
 
     match a.cmd:
@@ -309,6 +334,8 @@ def main(argv=None) -> int:
             return asyncio.run(terminal(a))
         case "link":
             return cmd_link(a)
+        case "govc":
+            return cmd_govc(a)
     return 2
 
 

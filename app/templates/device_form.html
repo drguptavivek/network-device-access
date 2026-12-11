@@ -44,10 +44,14 @@
   </fieldset>
 
   <fieldset>
-    <legend>HTTPS API / vSphere SDK</legend>
+    <legend>HTTPS API / vSphere SDK / govc</legend>
     <label>Base URL <input name="base_url" value="{{ device.base_url or '' }}" placeholder="https://host (default)"></label>
     <small>Aruba CX: append the REST version if needed, e.g. https://sw01/rest/v10.09.
            Proxmox: https://pve01:8006.</small>
+    <label class="inline"><input type="checkbox" name="govc_write" {% if device.govc_write %}checked{% endif %}>
+      govc: allow changes (power, snapshots, clone, …) — off by default</label>
+    <small>Off: agents can run read-only govc commands only. On: any govc command except those that reveal
+           credentials or touch files on the gateway. The vCenter account's role is then the real limit.</small>
   </fieldset>
 
   <fieldset>

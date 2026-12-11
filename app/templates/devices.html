@@ -25,6 +25,12 @@
           <input type="hidden" name="csrf" value="{{ csrf }}"><button class="small">Terminal</button>
         </form>
         {% endif %}
+        {% if 'govc' in protocols_of(d) %}
+        <form method="post" action="/admin/devices/{{ d.id }}/terminal">
+          <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="protocol" value="govc">
+          <button class="small">govc</button>
+        </form>
+        {% endif %}
         <a class="button small" href="/admin/devices/{{ d.id }}/edit">Edit</a>
         <form method="post" action="/admin/devices/{{ d.id }}/delete" hx-confirm="Delete {{ d.id }} and its credentials?" hx-boost="true">
           <input type="hidden" name="csrf" value="{{ csrf }}"><button class="small danger">Delete</button>

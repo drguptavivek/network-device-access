@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS devices (
     notes TEXT,
     enabled INTEGER NOT NULL DEFAULT 1,
     use_enable INTEGER NOT NULL DEFAULT 0,
+    govc_write INTEGER NOT NULL DEFAULT 0,
     secrets BLOB,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -59,7 +60,7 @@ CREATE INDEX IF NOT EXISTS transcripts_owner ON session_transcripts(owner, devic
 
 DEVICE_FIELDS = (
     "id", "name", "host", "device_type", "protocols", "port", "winrm_port", "platform", "username",
-    "base_url", "host_key", "notes", "enabled", "use_enable",
+    "base_url", "host_key", "notes", "enabled", "use_enable", "govc_write",
 )
 
 

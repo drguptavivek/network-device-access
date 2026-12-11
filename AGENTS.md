@@ -55,7 +55,7 @@ for slow commands. `--history` also prints the session so far.
 | GET  | `/api/devices` | Devices your token may use: `id`, `name`, `host`, `device_type`, `protocols` |
 | GET  | `/api/devices/{id}` | Details: `platform`, `base_url`, `username`, `ssh_port`, `winrm_port`, `notes` |
 | POST | `/api/devices/{id}/execute` | One shell command over SSH, or a PowerShell script over WinRM |
-| GET  | `/api/devices/{id}/session` | Your SSH session(s) to the device as a terminal shows them |
+| GET  | `/api/devices/{id}/session` | Your SSH / govc session(s) to the device as a terminal shows them |
 | POST | `/api/devices/{id}/handoff` | Open your interactive session if needed; returns `terminal_url` for the user |
 | WS   | `/api/devices/{id}/terminal` | Raw terminal on your interactive session (what `cgw term` uses) |
 | POST | `/api/devices/{id}/request` | One read-only HTTPS API call (`GET`/`HEAD`) |
@@ -158,6 +158,31 @@ watch your session live, and only **Take over** lets them type. While they have 
 
 When they click **Hand back**, carry on where they left off (check the transcript first).
 
+### govc (VMware)
+
+vCenter and ESXi devices with `govc` in `protocols` run [govc](https://github.com/vmware/govmomi/tree/main/govc)
+for you. You never set `GOVC_URL` or credentials; the gateway does.
+
+```bash
+cgw govc vc01 about
+cgw govc vc01 find / -type m -name 'web*'
+cgw govc vc01 vm.info -json web01
+cgw govc vc01 events -n 50 /DC0/vm/web01
+cgw govc vc01 metric.sample -n 12 -json /DC0/host/cluster/esx01 cpu.usage.average mem.usage.average
+cgw term vc01 --govc            # the govc console: `govc vc01> ` prompt, Ctrl-C stops a command
+```
+
+Over HTTP: `/execute` with `{"protocol": "govc", "command": "vm.info -json web01"}`. Type commands
+without `govc`, quoted as in a shell (`'my vm'`); nothing is expanded. Prefer `-json` output.
+
+* `govc_changes_allowed` in `GET /api/devices/{id}` says whether commands that change something (power,
+  snapshots, clone, …) are allowed on that device. If it is false, only reading commands run (`ls`, `find`,
+  `*.info`, `events`, `tasks`, `metric.sample`, …). Even when it is true, ask the user before changing
+  anything they didn't ask you to change.
+* Never available: `env`, `session.*`, `vm.console`, commands that read or write files on the gateway
+  (`datastore.upload`/`download`, `import.*`, `export.ovf`, …), and connection or debug flags (`-u`, `-k`,
+  `-debug`, …). These are refused with `error_type: "refused"`; don't try to work around them.
+
 ### `/request`
 
 ```json
@@ -212,7 +237,8 @@ capped at about 1 MiB (`truncated: true` means the output was cut).
 `error_type` values: `auth_failed`, `timeout`, `connection_error`, `host_key_mismatch` (device SSH key
 changed, so an administrator must re-pin it), `nonzero_exit`, `powershell_error`, `cli_error` (a network
 device rejected the command, e.g. `% Invalid input detected`; `output` has the device's message),
-`human_in_control` (the
+`refused` (a govc command or flag the gateway doesn't allow; `error` says why), `unavailable` (govc is not
+installed on the gateway), `human_in_control` (the
 user has taken over the session in the browser: wait and retry), `terminal_attached` (your own `cgw term`
 holds the session: detach it first), `error`.
 Report `auth_failed` and `host_key_mismatch` to the user instead of retrying.
@@ -291,7 +317,7 @@ hosts = vsphere("vc01", "HostSystem", ["name", "summary.hardware.model", "config
 * `/configs/cluster/v1/cluster`, `/configs/cluster/v1/distributedservicecards`
 * `/configs/security/v1/networksecuritypolicies`, `/configs/workload/v1/workloads`
 
-**VMware vCenter**: `https` (REST), `vsphere` and `ssh`.
+**VMware vCenter**: `https` (REST), `vsphere`, `govc` and `ssh`. With `govc`, see [govc (VMware)](#govc-vmware).
 
 * REST: `/api/vcenter/vm`, `/api/vcenter/host`, `/api/vcenter/cluster`, `/api/vcenter/datastore`,
   `/api/vcenter/network`, `/api/vcenter/vm/{vm}`, `/api/appliance/system/version`

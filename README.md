@@ -33,8 +33,8 @@ The gateway does not discover, model, correlate or report on anything. That is t
 | Cisco IOS / IOS-XE     | Netmiko `cisco_ios` (+ optional Cisco **Genie** parsing) |  |                       |             |
 | Other switch/router/FW | Netmiko (any platform)    |                    | token or Basic auth                     |             |
 | AMD Pensando PSM       |                           |                    | `/v1/login` cookie session              |             |
-| VMware vCenter         | Paramiko (appliance)      |                    | REST `/api/session`                     | **pyVmomi** |
-| VMware ESXi            | Paramiko                  |                    |                                         | **pyVmomi** |
+| VMware vCenter         | Paramiko (appliance)      |                    | REST `/api/session`                     | **pyVmomi**, **govc** |
+| VMware ESXi            | Paramiko                  |                    |                                         | **pyVmomi**, **govc** |
 | Proxmox VE             | Paramiko                  |                    | **proxmoxer** (API token or ticket)     |             |
 | Microsoft Hyper-V      | OpenSSH, if enabled       | **pypsrp**         |                                         |             |
 | Windows Server         | OpenSSH, if enabled       | **pypsrp**         |                                         |             |
@@ -44,6 +44,8 @@ The gateway does not discover, model, correlate or report on anything. That is t
 | Dell EMC Unity         | Paramiko (uemcli)         |                    | Basic + `X-EMC-REST-CLIENT`             |             |
 | NetBox                 |                           |                    | API token                               |             |
 | Generic SSH / HTTPS    | Paramiko                  |                    | Bearer token or Basic auth              |             |
+
+VMware devices can also enable **govc**, VMware's vSphere CLI, run by the gateway (see [govc](#govc)).
 
 One device record can enable several access methods (e.g. vCenter with HTTPS API + vSphere SDK + SSH);
 they share one set of credentials. Register a second record if a method needs different credentials.
@@ -131,6 +133,36 @@ The terminal page loads [xterm.js](https://xtermjs.org/) from the gateway itself
 `app/static/xterm/`, MIT licence). Because xterm.js creates styles at runtime, that one page's CSP allows
 inline styles; scripts stay `'self'` only.
 
+## govc
+
+With the **govc (VMware CLI)** access method ticked on a vCenter or ESXi device, agents can run
+[govc](https://github.com/vmware/govmomi/tree/main/govc) commands (`cgw govc vc01 vm.info -json web01`, or
+`/execute` with `"protocol": "govc"`). Each agent gets a **govc console**: a terminal session with the
+prompt `govc vc01> `, which works like an SSH session (Live sessions, the browser terminal with Take over,
+`cgw term vc01 --govc`, hand-off links, transcripts).
+
+The gateway runs govc itself. The URL and credentials are only in govc's own environment, and what the
+agent types becomes an argument list, never a shell command. govc logs in once per console and keeps
+its session in a private directory that is deleted when the console closes.
+
+* **Read-only by default.** Only commands that read run: `about`, `ls`, `find`, `tree`, `events`, `tasks`,
+  `logs` and any `*.info`, `*.ls`, `*.collect`, `*.sample`, `*.tail`, `*.ip`.
+* **govc: allow changes** (a checkbox in the device's settings) lets agents run everything else too: power,
+  snapshots, clone, `host.esxcli`, tags, … The vCenter account's role is then the real limit, so give it
+  only the privileges you want the agent to have.
+* **Never available**, even with changes allowed: commands that reveal credentials or tokens (`env`,
+  `session.*`, `vm.console`), commands and flags that read or write files on the gateway (`datastore.upload`
+  /`download`, `import.*`, `export.ovf`, `library.import`/`export`, `guest.upload`/`download`,
+  `logs.download`, …), and flags that change the connection or log traffic (`-u`, `-k`, `-cert`, `-key`,
+  `-debug`, `-trace`, `-persist-session`, …).
+
+Every command, allowed or refused, is in the audit log with the agent's name (or `admin` when you typed it).
+
+Install govc on the gateway host: download it from the
+[govmomi releases](https://github.com/vmware/govmomi/releases), or build it with Go
+(`git clone --depth 1 https://github.com/vmware/govmomi && cd govmomi/govc && go build`). The gateway uses
+`govc` on its `PATH`, or `GATEWAY_GOVC_PATH`.
+
 ## Registering devices
 
 * **Device ID**: a short stable name that agents use, such as `core-sw-01` or `vc01`.
@@ -171,6 +203,7 @@ Use **read-only accounts** on the devices. That is the main safeguard. The gatew
 | Terminal WebSockets | The browser socket needs the admin session cookie and a same-origin `Origin` header (browsers apply neither SameSite nor CSRF checks to WebSockets). The agent socket needs the bearer token and refuses any request that carries an `Origin` header, so web pages can't use it. |
 | Hand-off links | A link carries only a session handle; opening it still needs the admin passphrase. After unlock the gateway redirects only to its own `/admin/` paths. |
 | Session transcripts | Every SSH session is recorded as the terminal showed it (credentials masked), visible to its agent via `/session` and saved on close; the audit log links each one |
+| govc | Credentials only in govc's environment; arguments without a shell; read-only unless the device allows changes; commands and flags that reveal credentials or touch the gateway's files are always refused |
 | Destination control | Agents name a registered device, never a host. HTTPS paths cannot leave the registered base URL; redirects are not followed. |
 | SSH host keys | Pinned on first use; a changed key is refused with `host_key_mismatch` |
 | TLS to devices | Not verified by default (self-signed management certs). Set `GATEWAY_VERIFY_TLS=true` to require valid certificates. |

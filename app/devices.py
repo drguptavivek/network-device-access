@@ -32,8 +32,8 @@ DEVICE_TYPES: dict[str, DeviceType] = {
     "firewall": DeviceType("Firewall (other)", ("ssh", "https"), needs_platform=True),
     "pensando_psm": DeviceType("AMD Pensando PSM", ("https",), "psm"),
     # virtualisation
-    "vcenter": DeviceType("VMware vCenter", ("https", "vsphere", "ssh"), "vcenter"),
-    "esxi": DeviceType("VMware ESXi", ("vsphere", "ssh")),
+    "vcenter": DeviceType("VMware vCenter", ("https", "vsphere", "govc", "ssh"), "vcenter"),
+    "esxi": DeviceType("VMware ESXi", ("vsphere", "govc", "ssh")),
     "proxmox": DeviceType("Proxmox VE", ("https", "ssh"), "proxmox"),
     "hyperv": DeviceType("Microsoft Hyper-V host", ("winrm", "ssh")),
     # servers and out-of-band management
@@ -50,7 +50,8 @@ DEVICE_TYPES: dict[str, DeviceType] = {
     "generic_https": DeviceType("Generic HTTPS API", ("https",)),
 }
 
-PROTOCOL_LABELS = {"ssh": "SSH", "winrm": "WinRM (PowerShell)", "https": "HTTPS API", "vsphere": "vSphere SDK"}
+PROTOCOL_LABELS = {"ssh": "SSH", "winrm": "WinRM (PowerShell)", "https": "HTTPS API", "vsphere": "vSphere SDK",
+                   "govc": "govc (VMware CLI)"}
 
 COMMON_PLATFORMS = [
     "aruba_aoscx", "aruba_os", "aruba_procurve", "hp_procurve", "hp_comware", "cisco_ios",
@@ -133,7 +134,7 @@ def validate_device(form: dict, *, existing: dict | None = None) -> dict:
     data["username"] = (form.get("username") or "").strip() or None
 
     base_url = (form.get("base_url") or "").strip().rstrip("/") or None
-    if {"https", "vsphere"} & set(protocols):
+    if {"https", "vsphere", "govc"} & set(protocols):
         if not base_url:
             base_url = f"https://{data['host']}"
         parts = urlsplit(base_url)
@@ -156,6 +157,7 @@ def validate_device(form: dict, *, existing: dict | None = None) -> dict:
     data["notes"] = (form.get("notes") or "").strip()[:2000] or None
     data["enabled"] = 1 if form.get("enabled") in ("on", "1", "true", True) else 0
     data["use_enable"] = 1 if form.get("use_enable") in ("on", "1", "true", True) else 0
+    data["govc_write"] = 1 if "govc" in protocols and form.get("govc_write") in ("on", "1", "true", True) else 0
     return data
 
 
@@ -201,6 +203,7 @@ def public_view(device: dict, *, detail: bool = False) -> dict:
             username=device.get("username"),
             notes=device.get("notes"),
             ssh_host_key_pinned=bool(device.get("host_key")),
+            govc_changes_allowed=bool(device.get("govc_write")) if "govc" in view["protocols"] else None,
         )
     return view
 

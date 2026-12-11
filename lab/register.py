@@ -20,9 +20,10 @@ ENV = {k: shlex.split(v)[0] for k, v in (line.split("=", 1) for line in
        (Path(__file__).parent / "lab.env").read_text().splitlines() if line and not line.startswith("#"))}
 
 DEVICES = [
-    dict(id="lab-vcenter", name="vCenter (vcsim)", host="127.0.0.1", device_type="vcenter", protocols=["vsphere"],
+    dict(id="lab-vcenter", name="vCenter (vcsim)", host="127.0.0.1", device_type="vcenter",
+         protocols=["vsphere", "govc"], govc_write="on",  # the lab vCenter allows govc changes
          base_url="https://127.0.0.1:8989", username="ro@vsphere.local", password=ENV["LAB_VCENTER_PASSWORD"]),
-    dict(id="lab-esxi", name="ESXi (vcsim)", host="127.0.0.1", device_type="esxi", protocols=["vsphere"],
+    dict(id="lab-esxi", name="ESXi (vcsim)", host="127.0.0.1", device_type="esxi", protocols=["vsphere", "govc"],
          base_url="https://127.0.0.1:8990", username="root", password=ENV["LAB_ESXI_PASSWORD"]),
     dict(id="lab-cisco", name="Cisco IOS (FakeNOS)", host="127.0.0.1", device_type="cisco_ios", protocols=["ssh"],
          port="6001", username="ro", password=ENV["LAB_SWITCH_PASSWORD"]),

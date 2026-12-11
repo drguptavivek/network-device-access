@@ -6,8 +6,8 @@ real; never reuse them.
 
 | Device | Emulator | Gateway device | Reached through |
 |---|---|---|---|
-| vCenter | VMware **vcsim** (govmomi), vCenter mode | `lab-vcenter` | vSphere API (pyVmomi) |
-| ESXi | VMware **vcsim** `-esx` | `lab-esxi` | vSphere API |
+| vCenter | VMware **vcsim** (govmomi), vCenter mode | `lab-vcenter` | vSphere API (pyVmomi), govc (changes allowed) |
+| ESXi | VMware **vcsim** `-esx` | `lab-esxi` | vSphere API, govc (read-only) |
 | Cisco IOS | **FakeNOS** `cisco_ios` | `lab-cisco` | SSH (Netmiko) |
 | Arista EOS | **FakeNOS** `arista_eos` | `lab-arista` | SSH (Netmiko) |
 | iLO / iDRAC style BMC | OpenStack **sushy-tools** (fake driver) | `lab-bmc` | Redfish (HTTPS) |
@@ -34,6 +34,9 @@ uv run python lab/register.py          # registers and tests the devices, prints
 export GATEWAY_URL=... GATEWAY_TOKEN=...   # as printed
 cgw devices
 cgw vsphere lab-vcenter VirtualMachine name runtime.powerState
+cgw govc lab-vcenter find / -type m                    # needs govc on the gateway (see ../README.md#govc)
+cgw govc lab-vcenter vm.power -off DC0_H0_VM0          # allowed: lab-vcenter allows changes
+cgw govc lab-esxi vm.power -off ha-host-vm             # refused: lab-esxi is read-only
 cgw exec lab-cisco 'show ip interface brief' --parse
 cgw request lab-bmc /redfish/v1/Systems
 uv run python lab/special_chars.py --cli lab-cisco      # quoting / recovery test (add --linux ID)

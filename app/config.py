@@ -36,6 +36,7 @@ class Settings:
     admin_session_idle_minutes: int = 30
     ssh_session_idle_seconds: int = 300
     verify_tls: bool = False  # most management interfaces use self-signed certificates
+    govc_path: str | None = None  # VMware govc binary; default: govc on PATH
 
     @property
     def db_path(self) -> Path:
@@ -60,4 +61,5 @@ class Settings:
             admin_session_idle_minutes=int(os.environ.get("GATEWAY_ADMIN_IDLE_MINUTES", 30)),
             ssh_session_idle_seconds=int(os.environ.get("GATEWAY_SSH_SESSION_IDLE_SECONDS", 300)),
             verify_tls=_env_bool("GATEWAY_VERIFY_TLS", False),
+            govc_path=os.environ.get("GATEWAY_GOVC_PATH") or None,
         )
