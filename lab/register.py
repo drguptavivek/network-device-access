@@ -21,7 +21,7 @@ ENV = {k: shlex.split(v)[0] for k, v in (line.split("=", 1) for line in
 
 DEVICES = [
     dict(id="lab-vcenter", name="vCenter (vcsim)", host="127.0.0.1", device_type="vcenter",
-         protocols=["vsphere", "govc"], govc_write="on",  # the lab vCenter allows govc changes
+         protocols=["vsphere", "govc"], allow_changes="on",  # the lab vCenter allows govc changes
          base_url="https://127.0.0.1:8989", username="ro@vsphere.local", password=ENV["LAB_VCENTER_PASSWORD"]),
     dict(id="lab-esxi", name="ESXi (vcsim)", host="127.0.0.1", device_type="esxi", protocols=["vsphere", "govc"],
          base_url="https://127.0.0.1:8990", username="root", password=ENV["LAB_ESXI_PASSWORD"]),

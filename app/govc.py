@@ -5,7 +5,7 @@ the agent's words only as an argument list (no shell). Every session is a small 
 "govc console" (`govc vc01> `), so it works with the rest of the session machinery: transcripts, the
 browser terminal (watch / Take over), `cgw term` and hand-off links.
 
-What may run (see `check`):
+The console itself is shared with pvesh (see console.py). What may run (see `check`):
 * Never: commands that reveal credentials or session tokens, commands that read or write files on the
   gateway's own disk, and connection/debug flags that would redirect govc or log its traffic.
 * Read-only devices (the default): only commands that read (`ls`, `find`, `*.info`, `events`, ...).
@@ -25,8 +25,10 @@ import subprocess
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
 from typing import Callable
+
+from .console import ConsoleSessions, Refused, RunResult
+from .console import parse as _parse
 
 # Commands that are refused even when changes are allowed.
 BLOCKED_COMMANDS = {
@@ -62,19 +64,8 @@ READ_VERBS = {"info", "ls", "collect", "sample", "tail", "ip", "tree", "find"}
 COMMAND_RE = re.compile(r"^[a-z][a-z0-9._-]*$")
 
 
-class Refused(ValueError):
-    pass
-
-
 def parse(line: str) -> list[str]:
-    """A command line as typed (`govc vm.info -json "my vm"` or without `govc`) -> argument list."""
-    try:
-        args = shlex.split(line)
-    except ValueError as exc:
-        raise Refused(f"cannot parse the line: {exc}") from exc
-    if args and args[0] == "govc":
-        args = args[1:]
-    return args
+    return _parse(line, "govc")
 
 
 def is_read_only(command: str) -> bool:
@@ -114,15 +105,6 @@ def govc_binary(configured: str | None = None) -> str:
     if not path or not os.access(path, os.X_OK):
         raise FileNotFoundError("govc is not installed on the gateway (set GATEWAY_GOVC_PATH or put govc on PATH)")
     return path
-
-
-@dataclass
-class RunResult:
-    exit_code: int | None  # None: interrupted or timed out
-    output: str
-    truncated: bool = False
-    timed_out: bool = False
-    interrupted: bool = False
 
 
 class Runner:
@@ -205,204 +187,30 @@ flags are not available. {changes}
 """
 
 
-class Console:
-    """A pseudo-terminal running govc commands. It writes everything a terminal would show (echo,
-    output, prompts) straight into the session transcript, which every terminal view follows; it also
-    provides the small channel interface (`remote_conn`) the terminal relay and admin input use."""
-
-    RETURN = "\r"
-
-    def __init__(self, device: dict, runner: Runner, transcript, *, allow_changes: bool, max_timeout: int,
-                 audit: Callable[[list[str], RunResult | None, str | None], None]):
-        self.device_id, self.runner, self.transcript = device["id"], runner, transcript
-        self.allow_changes, self.max_timeout, self.audit = allow_changes, max_timeout, audit
-        self.base_prompt = f"govc {self.device_id}>"
-        self.remote_conn = self  # the "channel" the terminal relay talks to
-        self.closed = False
-        self._line, self._esc, self._last = "", "", ""
-        self._busy = threading.Lock()
-        changes = "Changes are allowed on this device." if allow_changes else "This device is read-only."
-        self._write(f"govc console for {self.device_id} ({device['base_url']}). {changes} Type `help`.\r\n")
-        self._prompt()
-
-    # --- output -----------------------------------------------------------------------------
-    def _write(self, text: str | bytes) -> None:
-        data = text.encode() if isinstance(text, str) else text
-        self.transcript.write(data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
-
-    def _prompt(self) -> None:
-        self._write(f"{self.base_prompt} ")
-
-    # --- running a line ---------------------------------------------------------------------
-    def run_line(self, line: str, timeout: float) -> tuple[list[str], RunResult | None, str | None]:
-        """Run one command line; output goes to the transcript as it arrives. Returns
-        (args, result, refusal). Callers hold the session; this also guards against overlap."""
-        if not self._busy.acquire(timeout=5):
-            return [], None, "the console is still running a command"
-        try:
-            if line.strip() in ("help", "?"):
-                changes = ("Changes are allowed on this device." if self.allow_changes
-                           else "This device is read-only: commands that change something are refused.")
-                self._write(HELP.format(changes=changes))
-                return ["help"], RunResult(0, ""), None
-            try:
-                args = parse(line)
-                if not args:
-                    return [], None, None
-                check(args, self.allow_changes)
-            except Refused as exc:
-                self._write(f"refused: {exc}\r\n")
-                self.audit(parse_safe(line), None, str(exc))
-                return parse_safe(line), None, str(exc)
-            result = self.runner.run(args, timeout, on_output=self._write)
-            if result.output and not result.output.endswith("\n"):
-                self._write("\r\n")
-            if result.timed_out:
-                self._write(f"[stopped: no result within {int(timeout)}s]\r\n")
-            elif result.interrupted:
-                self._write("^C\r\n")
-            elif result.exit_code:
-                self._write(f"[exit {result.exit_code}]\r\n")
-            self.audit(args, result, None)
-            return args, result, None
-        finally:
-            self._busy.release()
-
-    def execute(self, line: str, timeout: float):
-        """For /execute: as if the line were typed at the prompt."""
-        self._write(f"{line}\r\n")
-        try:
-            return self.run_line(line, timeout)
-        finally:
-            self._prompt()
-
-    # --- the channel interface (terminal relay, admin input) ------------------------------
-    def recv_ready(self) -> bool:
-        return False  # output is written to the transcript directly
-
-    def recv(self, _n: int) -> bytes:
-        return b""
-
-    def exit_status_ready(self) -> bool:
-        return self.closed
-
-    def resize_pty(self, width: int, height: int) -> None:
-        pass
-
-    def write_channel(self, text: str) -> None:
-        self.sendall(text.encode())
-
-    def read_channel_timing(self, last_read: float = 1.5, read_timeout: float = 15) -> str:
-        deadline = time.monotonic() + read_timeout
-        while self._busy.locked() and time.monotonic() < deadline:
-            time.sleep(0.1)
-        return self.base_prompt + " "
-
-    def sendall(self, data: bytes) -> None:
-        """Keystrokes from a terminal: a minimal line editor."""
-        for ch in data.decode(errors="ignore"):
-            if self._esc:  # skip escape sequences (arrow keys etc.)
-                self._esc += ch
-                if len(self._esc) > 1 and (ch.isalpha() or ch == "~") or len(self._esc) > 8:
-                    self._esc = ""
-                continue
-            if ch == "\x1b":
-                self._esc = ch
-                continue
-            if self._busy.locked():  # a command is running: only Ctrl-C does anything
-                if ch == "\x03":
-                    self.runner.cancel()
-                continue
-            if ch in "\r\n":
-                if ch == "\n" and self._last == "\r":
-                    self._last = ch
-                    continue
-                self._write("\r\n")
-                line, self._line = self._line, ""
-                if line.strip():
-                    threading.Thread(target=self._run_typed, args=(line,), daemon=True).start()
-                else:
-                    self._prompt()
-            elif ch in "\x7f\b":
-                if self._line:
-                    self._line = self._line[:-1]
-                    self._write("\b \b")
-            elif ch == "\x03":
-                self._line = ""
-                self._write("^C\r\n")
-                self._prompt()
-            elif ch == "\x15":  # Ctrl-U
-                self._write("\b \b" * len(self._line))
-                self._line = ""
-            elif ch == "\t":
-                self._line += " "
-                self._write(" ")
-            elif ch.isprintable():
-                self._line += ch
-                self._write(ch)
-            self._last = ch
-
-    def _run_typed(self, line: str) -> None:
-        try:
-            self.run_line(line, self.max_timeout)
-        finally:
-            self._prompt()
-
-    def close(self) -> None:
-        self.closed = True
-        self.runner.close()
-
-
-def parse_safe(line: str) -> list[str]:
-    try:
-        return parse(line)
-    except Refused:
-        return [line[:200]]
-
-
-class GovcSessions:
-    """govc consoles in the shared session pool, keyed (owner, device, "govc") like SSH sessions."""
+class GovcSessions(ConsoleSessions):
+    tool = "govc"
+    HELP = HELP
 
     def __init__(self, pool, *, binary: str | None, verify_tls: bool, max_bytes: int, max_timeout: int,
                  audit: Callable[..., None]):
-        self.pool, self.binary, self.verify_tls = pool, binary, verify_tls
-        self.max_bytes, self.max_timeout, self.audit = max_bytes, max_timeout, audit
+        super().__init__(pool, max_bytes=max_bytes, max_timeout=max_timeout, audit=audit)
+        self.binary, self.verify_tls = binary, verify_tls
 
-    def _connect(self, device: dict, secrets: dict, owner: str, actor: str):
-        key = (owner, device["id"], "govc")
+    def make_runner(self, device: dict, secrets: dict) -> Runner:
+        return Runner(device, secrets, binary=govc_binary(self.binary), verify_tls=self.verify_tls,
+                      max_bytes=self.max_bytes)
 
-        def audit(args, result, refusal):
-            current = dict(self.pool.all()).get(key)
-            who = "admin" if owner == "admin" or (current and current.human_control) else actor
-            self.audit(who, device["id"], args, result, refusal, secrets)
+    def check(self, args: list[str], allow_changes: bool) -> str:
+        return check(args, allow_changes)
 
-        def connect(transcript):
-            runner = Runner(device, secrets, binary=govc_binary(self.binary), verify_tls=self.verify_tls,
-                            max_bytes=self.max_bytes)
-            return Console(device, runner, transcript, allow_changes=bool(device.get("govc_write")),
-                           max_timeout=self.max_timeout, audit=audit)
-        return key, connect
-
-    def session(self, device: dict, secrets: dict, owner: str, actor: str):
-        """Open (or reuse) the console, e.g. for a terminal. Raises HumanInControl if an administrator holds it."""
-        from .ssh import HumanInControl
-
-        key, connect = self._connect(device, secrets, owner, actor)
-        current = dict(self.pool.all()).get(key)
-        if current is not None and current.human_control:
-            raise HumanInControl()
-        if current is not None and (current.agent_attached or current.lock.locked()):
-            return current
-        session, _ = self.pool.acquire(key, device, connect, lambda c: not c.closed, "govc")
-        self.pool.release(session)
-        return session
+    def target(self, device: dict) -> str:
+        return device["base_url"]
 
     def test(self, device: dict, secrets: dict) -> tuple[bool, str]:
         """Run `govc about` once, outside any session."""
         from .devices import scrub_output
 
-        runner = Runner(device, secrets, binary=govc_binary(self.binary), verify_tls=self.verify_tls,
-                        max_bytes=self.max_bytes)
+        runner = self.make_runner(device, secrets)
         try:
             result = runner.run(["about"], 30)
         finally:
@@ -410,46 +218,6 @@ class GovcSessions:
         lines = [ln.strip() for ln in result.output.splitlines() if ln.strip()]
         if result.exit_code == 0:
             name = next((ln.split(":", 1)[1].strip() for ln in lines if ln.startswith("FullName:")), "connected")
-            changes = "changes allowed" if device.get("govc_write") else "read-only"
+            changes = "changes allowed" if device.get("allow_changes") else "read-only"
             return True, f"govc about: {name} ({changes})"
         return False, scrub_output(lines[-1] if lines else "govc failed", secrets)
-
-    def execute(self, device: dict, secrets: dict, command: str, timeout: int, *, owner: str, actor: str):
-        from .devices import scrub_output
-        from .ssh import ExecResult, HumanInControl, _human_in_control
-
-        key, connect = self._connect(device, secrets, owner, actor)
-        current = dict(self.pool.all()).get(key)
-        if current is not None and current.human_control:
-            return _human_in_control("govc")
-        if current is not None and current.agent_attached:
-            return ExecResult(False, "", "Your terminal (cgw term) is attached to this govc console; detach it "
-                              "first, or use the terminal", "terminal_attached", mode="govc")
-        try:
-            session, reused = self.pool.acquire(key, device, connect, lambda c: not c.closed, "govc")
-        except HumanInControl:
-            return _human_in_control("govc")
-        except FileNotFoundError as exc:
-            return ExecResult(False, "", str(exc), "unavailable", mode="govc")
-        except Exception as exc:  # noqa: BLE001
-            return ExecResult(False, "", scrub_output(f"{type(exc).__name__}: {exc}", secrets), "error", mode="govc")
-        try:
-            _args, result, refusal = session.conn.execute(command, min(timeout, self.max_timeout))
-        finally:
-            self.pool.release(session)
-        if refusal:
-            res = ExecResult(False, "", f"Refused: {refusal}", "refused")
-        elif result is None:
-            res = ExecResult(True, "")
-        else:
-            output = scrub_output(result.output, secrets)
-            if result.timed_out:
-                res = ExecResult(False, output, f"No result within {timeout}s, so govc was stopped "
-                                 "(the console is kept).", "timeout", truncated=result.truncated)
-            elif result.exit_code:
-                res = ExecResult(False, output, f"govc exited with status {result.exit_code}", "nonzero_exit",
-                                 exit_code=result.exit_code, truncated=result.truncated)
-            else:
-                res = ExecResult(True, output, exit_code=0, truncated=result.truncated)
-        res.mode, res.session_reused = "govc", reused
-        return res

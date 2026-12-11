@@ -31,6 +31,7 @@ from .devices import (COMMON_PLATFORMS, DEVICE_TYPES, PROTOCOL_LABELS, SECRET_FI
                       host_key_fingerprint, load_secrets, merge_secrets, protocols_of, public_view, redact,
                       StreamMasker, scrub_output as redact_output, validate_device)
 from .govc import GovcSessions
+from .pvesh import PveshSessions
 from .http_api import HttpGateway, RequestRejected, classify_http_error
 from .ssh import HumanInControl, SessionPool, SSHExecutor, tidy
 from .vault import AgentToken, BadPassphrase, NotInitialized, RateLimited, Vault
@@ -45,7 +46,7 @@ ADMIN_COOKIE = "cg_admin"
 class ExecuteRequest(BaseModel):
     command: str = Field(min_length=1, max_length=4096)
     timeout: int = Field(default=30, ge=1)
-    protocol: Literal["ssh", "winrm", "govc"] | None = None  # default: first enabled shell-like protocol
+    protocol: Literal["ssh", "winrm", "govc", "pvesh"] | None = None  # default: first enabled shell-like protocol
     parse: bool = False  # Cisco only: also return Genie-parsed structured output
     shell: bool = False  # servers: run in a persistent interactive shell instead of a one-shot exec channel
     expect: str | None = Field(default=None, max_length=200)  # regex for a custom prompt to stop at
@@ -114,14 +115,17 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
                  detail=host_key_fingerprint(key_line))
 
     ssh = SSHExecutor(settings.data_dir, settings.max_output_bytes, pool, pin_host_key)
-    def govc_audit(actor, device_id, args, result, refusal, secrets) -> None:
+    def console_audit(actor, device_id, tool, args, result, refusal, secrets) -> None:
         error = ("refused" if refusal else None if result is None else "timeout" if result.timed_out
                  else "interrupted" if result.interrupted else "nonzero_exit" if result.exit_code else None)
-        db.audit(actor=actor, action="govc.execute", device_id=device_id, success=error is None,
+        db.audit(actor=actor, action=f"{tool}.execute", device_id=device_id, success=error is None,
                  detail=redact(shlex.join(args), secrets)[:500], error=error)
 
-    govc = GovcSessions(pool, binary=settings.govc_path, verify_tls=settings.verify_tls,
-                        max_bytes=settings.max_output_bytes, max_timeout=settings.max_timeout, audit=govc_audit)
+    limits = dict(max_bytes=settings.max_output_bytes, max_timeout=settings.max_timeout, audit=console_audit)
+    consoles = {  # command consoles (see console.py), by protocol
+        "govc": GovcSessions(pool, binary=settings.govc_path, verify_tls=settings.verify_tls, **limits),
+        "pvesh": PveshSessions(pool, connect=lambda d, s: ssh._paramiko_connect(d, s, 30), **limits),
+    }
     http = HttpGateway(settings.max_output_bytes, verify_tls=settings.verify_tls, transport=http_transport)
     vsphere = VSphereGateway(settings.max_output_bytes, verify_tls=settings.verify_tls)
     for cb in (pool.close_all, http.close_all, vsphere.close_all):
@@ -187,20 +191,20 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
         return device
 
     def terminal_protocol(device: dict, requested: str | None) -> str:
-        """Which interactive session a terminal uses: SSH, or a govc console (VMware)."""
+        """Which interactive session a terminal uses: SSH, or a command console (govc, pvesh)."""
         enabled = protocols_of(device)
         if requested:
-            if requested not in ("ssh", "govc") or requested not in enabled:
+            if requested not in ("ssh", *consoles) or requested not in enabled:
                 raise HTTPException(400, f"Device {device['id']} has no {requested} terminal")
             return requested
-        for p in ("ssh", "govc"):
+        for p in ("ssh", *consoles):
             if p in enabled:
                 return p
-        raise HTTPException(400, f"Device {device['id']} has no terminal access (SSH or govc) enabled")
+        raise HTTPException(400, f"Device {device['id']} has no terminal access (SSH, govc or pvesh) enabled")
 
     def interactive_session(device: dict, secrets: dict, owner: str, actor: str, protocol: str):
-        if protocol == "govc":
-            return govc.session(device, secrets, owner, actor)
+        if protocol in consoles:
+            return consoles[protocol].session(device, secrets, owner, actor)
         return ssh.terminal_session(device, secrets, owner=owner)
 
     def terminal_url(request: Request, sid: str) -> str:
@@ -234,13 +238,14 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
     def execute(device_id: str, body: ExecuteRequest, token: AgentToken = Depends(agent)):
         device = device_for(token, device_id)
         enabled = protocols_of(device)
-        protocol = body.protocol or next((p for p in enabled if p in ("ssh", "winrm", "govc")), "ssh")
+        protocol = body.protocol or next((p for p in enabled if p in ("ssh", "winrm", *consoles)), "ssh")
         device_for(token, device_id, protocol)  # 400 if that protocol is not enabled
         secrets = secrets_for(device)
         timeout = min(body.timeout, settings.max_timeout)
         start = time.monotonic()
-        if protocol == "govc":
-            result = govc.execute(device, secrets, body.command, timeout, owner=token.id, actor=token.actor)
+        if protocol in consoles:
+            result = consoles[protocol].execute(device, secrets, body.command, timeout, owner=token.id,
+                                                actor=token.actor)
         elif protocol == "ssh":
             result = ssh.execute(device, secrets, body.command, timeout, owner=token.id,
                                  shell=body.shell, expect=body.expect, reset=body.reset)
@@ -257,7 +262,7 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
                 except parsing.ParseUnavailable as exc:
                     parse_error = str(exc)
         ms = int((time.monotonic() - start) * 1000)
-        if protocol != "govc":  # the govc console audits each command itself
+        if protocol not in consoles:  # consoles audit each command themselves
             db.audit(actor=token.actor, action=f"{protocol}.execute", device_id=device_id,
                      detail=redact(body.command, secrets), success=result.success, duration_ms=ms,
                      error=result.error_type)
@@ -292,16 +297,16 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
                 token: AgentToken = Depends(agent)):
         """Open (or reuse) this agent's interactive session to the device and return a link for the
         user: it opens the session in the browser terminal, read-only until they click Take over.
-        `protocol`: ssh (default when enabled) or govc."""
+        `protocol`: ssh (default when enabled), govc or pvesh."""
         device = device_for(token, device_id)
         protocol = terminal_protocol(device, protocol)
         secrets = secrets_for(device)
-        mode = "govc" if protocol == "govc" else None
+        mode = protocol if protocol in consoles else None
         try:
             s = interactive_session(device, secrets, token.id, token.actor, protocol)
         except HumanInControl:
             s = next(s for _, s in pool.sessions_for(token.id, device_id)
-                     if (s.mode == "govc") == (mode == "govc") and s.mode != "exec")
+                     if (s.mode == mode if mode else s.mode in ("cli", "shell")))
         except Exception as exc:  # noqa: BLE001
             db.audit(actor=token.actor, action="ssh.terminal.handoff", device_id=device_id, success=False,
                      error="connection_error")
@@ -531,8 +536,8 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
                     ok, msg = r.success, r.output or r.error
                 elif proto == "https":
                     ok, msg = http.test(device, secrets)
-                elif proto == "govc":
-                    ok, msg = govc.test(device, secrets)
+                elif proto in consoles:
+                    ok, msg = consoles[proto].test(device, secrets)
                 else:
                     ok, msg = vsphere.test(device, secrets)
             except Exception as exc:  # noqa: BLE001

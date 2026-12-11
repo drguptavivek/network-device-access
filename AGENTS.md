@@ -175,13 +175,36 @@ cgw term vc01 --govc            # the govc console: `govc vc01> ` prompt, Ctrl-C
 Over HTTP: `/execute` with `{"protocol": "govc", "command": "vm.info -json web01"}`. Type commands
 without `govc`, quoted as in a shell (`'my vm'`); nothing is expanded. Prefer `-json` output.
 
-* `govc_changes_allowed` in `GET /api/devices/{id}` says whether commands that change something (power,
+* `changes_allowed` in `GET /api/devices/{id}` says whether commands that change something (power,
   snapshots, clone, …) are allowed on that device. If it is false, only reading commands run (`ls`, `find`,
   `*.info`, `events`, `tasks`, `metric.sample`, …). Even when it is true, ask the user before changing
   anything they didn't ask you to change.
 * Never available: `env`, `session.*`, `vm.console`, commands that read or write files on the gateway
   (`datastore.upload`/`download`, `import.*`, `export.ovf`, …), and connection or debug flags (`-u`, `-k`,
   `-debug`, …). These are refused with `error_type: "refused"`; don't try to work around them.
+
+### pvesh (Proxmox)
+
+Proxmox devices with `pvesh` in `protocols` run Proxmox's API shell on the node for you. The paths are
+the Proxmox API's (<https://pve.proxmox.com/pve-docs/api-viewer/>).
+
+```bash
+cgw pvesh pve1 get /cluster/resources --type vm --output-format json
+cgw pvesh pve1 ls /nodes
+cgw pvesh pve1 get /nodes/pve1/qemu/100/config --output-format json
+cgw pvesh pve1 get /nodes/pve1/storage --output-format json
+cgw term pve1 --pvesh            # the pvesh console: `pvesh pve1> ` prompt
+```
+
+Over HTTP: `/execute` with `{"protocol": "pvesh", "command": "get /nodes --output-format json"}`. Always add
+`--output-format json`.
+
+* `get`, `ls`, `usage` and `help` always run. `set`, `create` and `delete` need `changes_allowed: true` in
+  `GET /api/devices/{id}`; even then, ask the user before changing anything they didn't ask you to change.
+* `sudo: a password is required` in the output means the node itself doesn't let the gateway's account run
+  that pvesh command. That is the node's policy: report it, don't retry.
+* Never available: login tickets, passwords, API tokens, two-factor settings, console proxies and
+  `/nodes/{node}/execute` (`error_type: "refused"`).
 
 ### `/request`
 
@@ -237,8 +260,8 @@ capped at about 1 MiB (`truncated: true` means the output was cut).
 `error_type` values: `auth_failed`, `timeout`, `connection_error`, `host_key_mismatch` (device SSH key
 changed, so an administrator must re-pin it), `nonzero_exit`, `powershell_error`, `cli_error` (a network
 device rejected the command, e.g. `% Invalid input detected`; `output` has the device's message),
-`refused` (a govc command or flag the gateway doesn't allow; `error` says why), `unavailable` (govc is not
-installed on the gateway), `human_in_control` (the
+`refused` (a govc/pvesh command, path or flag the gateway doesn't allow; `error` says why), `unavailable`
+(govc is not installed on the gateway), `human_in_control` (the
 user has taken over the session in the browser: wait and retry), `terminal_attached` (your own `cgw term`
 holds the session: detach it first), `error`.
 Report `auth_failed` and `host_key_mismatch` to the user instead of retrying.
@@ -338,12 +361,12 @@ on the host. ESXCLI can return JSON with `--formatter=json`:
 `esxcli --formatter=json network nic list`, `esxcli --formatter=json network vswitch standard list`,
 `esxcli --formatter=json storage core adapter list`, `esxcli --formatter=json system version get`.
 
-**Proxmox VE**: `https` (paths with or without the `/api2/json` prefix) and `ssh`.
+**Proxmox VE**: `https` (paths with or without the `/api2/json` prefix), `pvesh` and `ssh`.
 
 * `/cluster/status`, `/cluster/resources`, `/nodes`, `/nodes/{node}/qemu`, `/nodes/{node}/lxc`,
   `/nodes/{node}/storage`, `/nodes/{node}/network`, `/cluster/backup`, `/nodes/{node}/tasks`
-* Over `ssh`, prefer the API. `pvesh` (the official CLI, `pvesh get /cluster/resources --output-format json`)
-  only works as root, so a read-only account cannot use it.
+* With `pvesh`, the same paths through Proxmox's own CLI on the node: see [pvesh (Proxmox)](#pvesh-proxmox).
+* Over plain `ssh`, `pvesh` usually fails (it needs root); use the `pvesh` method instead.
 
 **HPE iLO, Dell iDRAC, other Redfish BMCs**: `https` (Redfish).
 

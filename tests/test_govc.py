@@ -51,7 +51,7 @@ def vcenter(client, *, write=False, device_id="vc01"):
     fields = dict(id=device_id, name="vCenter", host="vc.lab", device_type="vcenter", protocols=["govc"],
                   username="ro@vsphere.local", password="VcPass-123!")
     if write:
-        fields["govc_write"] = "on"
+        fields["allow_changes"] = "on"
     add_device(client, client.csrf, **fields)
     return new_token(client, client.csrf, name="vmware-agent")
 
@@ -103,7 +103,7 @@ def test_govc_runs_with_credentials_only_in_its_environment(gw):
     assert "VcPass-123!" not in json.dumps(body)
     assert run(gw, token, "about")["session_reused"] is True
     detail = gw.get("/api/devices/vc01", headers=bearer(token)).json()
-    assert detail["govc_changes_allowed"] is False and "govc" in detail["protocols"]
+    assert detail["changes_allowed"] is False and "govc" in detail["protocols"]
 
 
 def test_govc_refusals_and_read_only_device(gw):
@@ -116,11 +116,11 @@ def test_govc_refusals_and_read_only_device(gw):
     assert "govc.execute" in audit and "refused" in audit and "VcPass-123!" not in audit
 
 
-def test_govc_changes_allowed_device(gw):
+def test_changes_allowed_device(gw):
     token = vcenter(gw, write=True)
     body = run(gw, token, "vm.power -off web01")
     assert body["success"] and json.loads(body["output"])["args"] == ["vm.power", "-off", "web01"]
-    assert gw.get("/api/devices/vc01", headers=bearer(token)).json()["govc_changes_allowed"] is True
+    assert gw.get("/api/devices/vc01", headers=bearer(token)).json()["changes_allowed"] is True
     assert run(gw, token, "env")["error_type"] == "refused"  # still never
 
 

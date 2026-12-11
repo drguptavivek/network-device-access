@@ -35,7 +35,7 @@ The gateway does not discover, model, correlate or report on anything. That is t
 | AMD Pensando PSM       |                           |                    | `/v1/login` cookie session              |             |
 | VMware vCenter         | Paramiko (appliance)      |                    | REST `/api/session`                     | **pyVmomi**, **govc** |
 | VMware ESXi            | Paramiko                  |                    |                                         | **pyVmomi**, **govc** |
-| Proxmox VE             | Paramiko                  |                    | **proxmoxer** (API token or ticket)     |             |
+| Proxmox VE             | Paramiko; **pvesh** console |                  | **proxmoxer** (API token or ticket)     |             |
 | Microsoft Hyper-V      | OpenSSH, if enabled       | **pypsrp**         |                                         |             |
 | Windows Server         | OpenSSH, if enabled       | **pypsrp**         |                                         |             |
 | Linux                  | Paramiko                  |                    |                                         |             |
@@ -45,7 +45,8 @@ The gateway does not discover, model, correlate or report on anything. That is t
 | NetBox                 |                           |                    | API token                               |             |
 | Generic SSH / HTTPS    | Paramiko                  |                    | Bearer token or Basic auth              |             |
 
-VMware devices can also enable **govc**, VMware's vSphere CLI, run by the gateway (see [govc](#govc)).
+VMware devices can also enable **govc**, VMware's vSphere CLI, run by the gateway (see [govc](#govc)), and
+Proxmox devices **pvesh**, Proxmox's API shell, run on the node over SSH (see [pvesh](#pvesh-proxmox)).
 
 One device record can enable several access methods (e.g. vCenter with HTTPS API + vSphere SDK + SSH);
 they share one set of credentials. Register a second record if a method needs different credentials.
@@ -147,7 +148,7 @@ its session in a private directory that is deleted when the console closes.
 
 * **Read-only by default.** Only commands that read run: `about`, `ls`, `find`, `tree`, `events`, `tasks`,
   `logs` and any `*.info`, `*.ls`, `*.collect`, `*.sample`, `*.tail`, `*.ip`.
-* **govc: allow changes** (a checkbox in the device's settings) lets agents run everything else too: power,
+* **govc / pvesh: allow changes** (a checkbox in the device's settings) lets agents run everything else too: power,
   snapshots, clone, `host.esxcli`, tags, … The vCenter account's role is then the real limit, so give it
   only the privileges you want the agent to have.
 * **Never available**, even with changes allowed: commands that reveal credentials or tokens (`env`,
@@ -162,6 +163,37 @@ Install govc on the gateway host: download it from the
 [govmomi releases](https://github.com/vmware/govmomi/releases), or build it with Go
 (`git clone --depth 1 https://github.com/vmware/govmomi && cd govmomi/govc && go build`). The gateway uses
 `govc` on its `PATH`, or `GATEWAY_GOVC_PATH`.
+
+## pvesh (Proxmox)
+
+With **pvesh (Proxmox CLI, over SSH)** ticked on a Proxmox device, agents get a **pvesh console**
+(`pvesh pve1> `) that works like the govc console: Live sessions, the browser terminal, `cgw term pve1 --pvesh`,
+hand-off links and transcripts. One-off commands: `cgw pvesh pve1 get /cluster/resources --output-format json`,
+or `/execute` with `"protocol": "pvesh"`.
+
+pvesh only runs on a Proxmox node, normally as root, so the gateway logs in to the node with the device's
+SSH settings (port, credentials, pinned host key) and runs `/usr/bin/pvesh ARGS` there. Every argument is
+shell-quoted, so what the agent types can never become a shell command. Each command gets its own terminal
+on the node, so Ctrl-C and timeouts really stop it.
+
+* **Read-only by default**: `get`, `ls`, `usage`, `help`. With **allow changes**, also `set`, `create` and
+  `delete` (start/stop VMs, snapshots, config, …).
+* **Never available**: `/access/ticket`, `/access/password`, creating API tokens, two-factor settings, the
+  console proxies (`termproxy`, `vncproxy`, `spiceproxy`, `vncwebsocket`, `mtunnel`) and `/nodes/{node}/execute`.
+
+**Account on the node.** As `root`, the gateway runs pvesh directly. For any other user it runs
+`sudo -n /usr/bin/pvesh …`, which lets the node enforce its own limit as well. For a read-only agent
+account (install `sudo` first; Proxmox doesn't ship it):
+
+```
+# /etc/sudoers.d/gateway-pvesh  (edit with: visudo -f /etc/sudoers.d/gateway-pvesh)
+gateway ALL=(root) NOPASSWD: /usr/bin/pvesh get *, /usr/bin/pvesh ls *, /usr/bin/pvesh usage *, /usr/bin/pvesh help *
+```
+
+Then even a device with *allow changes* ticked can't change anything on that node: sudo refuses
+`set`/`create`/`delete`. Add those verbs to the rule only where you want agents to make changes. The
+account also has an SSH login, so for agents that only need pvesh, leave the device's **SSH** method
+unticked.
 
 ## Registering devices
 
@@ -220,13 +252,15 @@ Besides the unit tests (with mocked devices), the gateway has been run end to en
 * a real OpenSSH server (Linux): exec and persistent shell sessions, the browser terminal and `cgw term`;
 * VMware **vcsim** as vCenter and as ESXi (vSphere API);
 * **FakeNOS** Cisco IOS and Arista EOS (SSH CLI, `enable`, Genie parsing);
-* OpenStack **sushy-tools** as a Redfish BMC.
+* OpenStack **sushy-tools** as a Redfish BMC;
+* pvesh over real SSH with `sudo -n` and a read-only sudoers rule, using a stand-in `pvesh` that reports what it
+  was asked (no Proxmox emulator exists; the API paths and policy follow the Proxmox API reference).
 
 [lab/](lab/README.md) has scripts that start these emulators and register them, so you can try the
 gateway (or a home lab setup) without real hardware, and a test of awkward commands: quotes, `$`, `:`,
 `!`, backslashes, unicode, prompt-like output, 400-character lines, unclosed quotes and programs waiting
 for input. Proxmox, Hyper-V/Windows, Aruba AOS-CX, Dell Unity and NetBox have no emulator there; they are
-covered by unit tests against the vendor libraries' interfaces only.
+covered by unit tests against the vendor libraries' interfaces only (pvesh: as above).
 
 ## Development
 

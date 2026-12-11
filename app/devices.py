@@ -34,7 +34,7 @@ DEVICE_TYPES: dict[str, DeviceType] = {
     # virtualisation
     "vcenter": DeviceType("VMware vCenter", ("https", "vsphere", "govc", "ssh"), "vcenter"),
     "esxi": DeviceType("VMware ESXi", ("vsphere", "govc", "ssh")),
-    "proxmox": DeviceType("Proxmox VE", ("https", "ssh"), "proxmox"),
+    "proxmox": DeviceType("Proxmox VE", ("https", "ssh", "pvesh"), "proxmox"),
     "hyperv": DeviceType("Microsoft Hyper-V host", ("winrm", "ssh")),
     # servers and out-of-band management
     "windows": DeviceType("Windows Server", ("winrm", "ssh")),
@@ -51,7 +51,8 @@ DEVICE_TYPES: dict[str, DeviceType] = {
 }
 
 PROTOCOL_LABELS = {"ssh": "SSH", "winrm": "WinRM (PowerShell)", "https": "HTTPS API", "vsphere": "vSphere SDK",
-                   "govc": "govc (VMware CLI)"}
+                   "govc": "govc (VMware CLI)", "pvesh": "pvesh (Proxmox CLI, over SSH)"}
+CONSOLE_PROTOCOLS = ("govc", "pvesh")  # command consoles; "allow changes" applies to these
 
 COMMON_PLATFORMS = [
     "aruba_aoscx", "aruba_os", "aruba_procurve", "hp_procurve", "hp_comware", "cisco_ios",
@@ -157,7 +158,8 @@ def validate_device(form: dict, *, existing: dict | None = None) -> dict:
     data["notes"] = (form.get("notes") or "").strip()[:2000] or None
     data["enabled"] = 1 if form.get("enabled") in ("on", "1", "true", True) else 0
     data["use_enable"] = 1 if form.get("use_enable") in ("on", "1", "true", True) else 0
-    data["govc_write"] = 1 if "govc" in protocols and form.get("govc_write") in ("on", "1", "true", True) else 0
+    data["allow_changes"] = 1 if (set(CONSOLE_PROTOCOLS) & set(protocols)
+                                  and form.get("allow_changes") in ("on", "1", "true", True)) else 0
     return data
 
 
@@ -196,14 +198,15 @@ def public_view(device: dict, *, detail: bool = False) -> dict:
     }
     if detail:
         view.update(
-            ssh_port=device["port"] if "ssh" in view["protocols"] else None,
+            ssh_port=device["port"] if {"ssh", "pvesh"} & set(view["protocols"]) else None,
             winrm_port=device.get("winrm_port") if "winrm" in view["protocols"] else None,
             platform=device.get("platform"),
             base_url=device.get("base_url"),
             username=device.get("username"),
             notes=device.get("notes"),
             ssh_host_key_pinned=bool(device.get("host_key")),
-            govc_changes_allowed=bool(device.get("govc_write")) if "govc" in view["protocols"] else None,
+            changes_allowed=(bool(device.get("allow_changes"))
+                             if set(CONSOLE_PROTOCOLS) & set(view["protocols"]) else None),
         )
     return view
 

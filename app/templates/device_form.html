@@ -28,7 +28,7 @@
   </fieldset>
 
   <fieldset>
-    <legend>SSH</legend>
+    <legend>SSH <small>(also used by pvesh)</small></legend>
     <label>Port <input name="port" type="number" min="1" max="65535" value="{{ device.port or 22 }}"></label>
     <label>Netmiko platform <input name="platform" list="platforms" value="{{ device.platform or '' }}" placeholder="blank = plain SSH (Paramiko)"></label>
     <datalist id="platforms">{% for p in platforms %}<option value="{{ p }}">{% endfor %}</datalist>
@@ -48,10 +48,11 @@
     <label>Base URL <input name="base_url" value="{{ device.base_url or '' }}" placeholder="https://host (default)"></label>
     <small>Aruba CX: append the REST version if needed, e.g. https://sw01/rest/v10.09.
            Proxmox: https://pve01:8006.</small>
-    <label class="inline"><input type="checkbox" name="govc_write" {% if device.govc_write %}checked{% endif %}>
-      govc: allow changes (power, snapshots, clone, …) — off by default</label>
-    <small>Off: agents can run read-only govc commands only. On: any govc command except those that reveal
-           credentials or touch files on the gateway. The vCenter account's role is then the real limit.</small>
+    <label class="inline"><input type="checkbox" name="allow_changes" {% if device.allow_changes %}checked{% endif %}>
+      govc / pvesh: allow changes (power, snapshots, clone, config, …) — off by default</label>
+    <small>Off: agents can run read-only govc and pvesh commands only (govc <code>*.info</code>, <code>ls</code>, …;
+           pvesh <code>get</code>, <code>ls</code>, <code>usage</code>). On: also commands that change something, except
+           those that reveal credentials or open consoles. The device account's permissions are then the real limit.</small>
   </fieldset>
 
   <fieldset>
