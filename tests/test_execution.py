@@ -1,0 +1,449 @@
+"""SSH, WinRM, HTTPS API and vSphere execution with mocked connections and vendor libraries."""
+
+import json
+
+import httpx
+import netmiko
+import paramiko
+import pytest
+
+import app.ssh as ssh_mod
+from app.ssh import SSHExecutor
+
+from .conftest import add_device, bearer, new_token
+from .test_api import HOST_KEY
+
+
+def run(client, token, device, **body):
+    return client.post(f"/api/devices/{device}/execute", json=body, headers=bearer(token)).json()
+
+
+def api(client, token, device, **body):
+    return client.post(f"/api/devices/{device}/request", json=body, headers=bearer(token)).json()
+
+
+# --- SSH (Paramiko) ---------------------------------------------------------------------------
+
+class FakeChannel:
+    def __init__(self, stdout: bytes, stderr: bytes = b"", status: int = 0):
+        self.out, self.err, self.status, self.command = stdout, stderr, status, None
+
+    def settimeout(self, t): pass
+    def exec_command(self, cmd): self.command = cmd
+    def recv_ready(self): return bool(self.out)
+    def recv_stderr_ready(self): return bool(self.err)
+    def recv(self, n): data, self.out = self.out[:n], self.out[n:]; return data
+    def recv_stderr(self, n): data, self.err = self.err[:n], self.err[n:]; return data
+    def exit_status_ready(self): return True
+    def recv_exit_status(self): return self.status
+    def close(self): pass
+
+
+class FakeClient:
+    def __init__(self, channel): self.channel, self.closed = channel, False
+    def get_transport(self): return self
+    def open_session(self, timeout=None): return self.channel
+    def close(self): self.closed = True
+
+
+@pytest.fixture
+def linux(client, admin):
+    add_device(client, admin, id="web-01", name="Web 1", host="10.1.1.5", device_type="linux",
+               protocols=["ssh"], username="ro", password="LinuxPass-999", host_key=HOST_KEY)
+    return new_token(client, admin)
+
+
+def test_paramiko_execute(client, linux, monkeypatch):
+    chan = FakeChannel(b"Ubuntu 24.04 LTS\npassword is LinuxPass-999\n", b"", 0)
+    seen = {}
+
+    def fake_connect(self, device, secrets, timeout):
+        seen.update(device=device, secrets=secrets)
+        return FakeClient(chan)
+
+    monkeypatch.setattr(SSHExecutor, "_paramiko_connect", fake_connect)
+    r = client.post("/api/devices/web-01/execute", json={"command": "lsb_release -d"}, headers=bearer(linux))
+    body = r.json()
+    assert r.status_code == 200 and body["success"] and body["exit_code"] == 0 and body["protocol"] == "ssh"
+    assert "Ubuntu 24.04" in body["output"]
+    assert "LinuxPass-999" not in body["output"]  # stored credentials scrubbed from output
+    assert chan.command == "lsb_release -d"
+    assert seen["secrets"]["password"] == "LinuxPass-999"
+    audit = client.get("/admin/audit").text
+    assert "ssh.execute" in audit and "lsb_release -d" in audit
+
+
+def test_paramiko_nonzero_exit_and_truncation(client, linux, monkeypatch, app):
+    app.state.ssh.max_bytes = 10
+    chan = FakeChannel(b"x" * 100, b"oops", 2)
+    monkeypatch.setattr(SSHExecutor, "_paramiko_connect", lambda *a: FakeClient(chan))
+    body = run(client, linux, "web-01", command="false")
+    assert body["success"] is False and body["exit_code"] == 2 and body["error_type"] == "nonzero_exit"
+    assert body["truncated"] is True and len(body["output"]) <= 10
+
+
+def test_connection_failure_is_structured(client, linux, monkeypatch):
+    def boom(*a):
+        raise paramiko.AuthenticationException("Authentication failed.")
+
+    monkeypatch.setattr(SSHExecutor, "_paramiko_connect", boom)
+    body = run(client, linux, "web-01", command="uptime")
+    assert body["success"] is False and body["error_type"] == "auth_failed"
+
+
+class FakeSSHClient:
+    """Stands in for paramiko.SSHClient to observe host-key handling."""
+    server_key = paramiko.ECDSAKey.generate()
+    instances = []
+
+    def __init__(self):
+        self.keys, self.policy = paramiko.HostKeys(), None
+        FakeSSHClient.instances.append(self)
+
+    def get_host_keys(self): return self.keys
+    def set_missing_host_key_policy(self, policy): self.policy = policy
+    def connect(self, *a, **k): pass
+    def get_transport(self): return self
+    def get_remote_server_key(self): return self.server_key
+    def close(self): pass
+
+
+def test_host_key_pinned_on_first_connection(client, admin, app, monkeypatch):
+    monkeypatch.setattr(ssh_mod.paramiko, "SSHClient", FakeSSHClient)
+    add_device(client, admin, id="new-01", name="New", host="10.1.1.7", device_type="linux",
+               protocols=["ssh"], username="ro", password="pw-123456")
+    token = new_token(client, admin)
+    assert client.post("/admin/devices/new-01/test", data={"csrf": admin}).status_code == 200
+    first = FakeSSHClient.instances[-1]
+    assert isinstance(first.policy, paramiko.AutoAddPolicy)
+    pinned = app.state.db.get_device("new-01")["host_key"]
+    assert pinned == f"{FakeSSHClient.server_key.get_name()} {FakeSSHClient.server_key.get_base64()}"
+    assert "ssh.hostkey.pinned" in client.get("/admin/audit").text
+    # later connections enforce the pinned key
+    app.state.ssh.test(app.state.db.get_device("new-01"), {"password": "pw-123456"})
+    later = FakeSSHClient.instances[-1]
+    assert isinstance(later.policy, paramiko.RejectPolicy)
+    assert later.keys.lookup("10.1.1.7") is not None
+    assert client.get("/api/devices/new-01", headers=bearer(token)).json()["ssh_host_key_pinned"] is True
+
+
+# --- SSH (Netmiko) ----------------------------------------------------------------------------
+
+class FakeNetmiko:
+    instances = []
+
+    def __init__(self, **kwargs):
+        self.kwargs, self.enabled, self.disconnected = kwargs, False, False
+        self.known_hosts = open(kwargs["alt_key_file"]).read() if kwargs.get("alt_key_file") else None
+        self.remote_conn_pre = FakeSSHClient()
+        FakeNetmiko.instances.append(self)
+
+    def enable(self): self.enabled = True
+    def send_command(self, cmd, read_timeout): return f"output of {cmd}"
+    def disconnect(self): self.disconnected = True
+
+
+def test_netmiko_execute_strict_host_keys_no_enable(client, admin, monkeypatch):
+    monkeypatch.setattr(netmiko, "ConnectHandler", FakeNetmiko)
+    add_device(client, admin, id="core-sw-01", name="Core", host="10.0.0.1", device_type="aruba_cx",
+               protocols=["ssh"], port="2222", username="ro", password="SwitchPass-123",
+               enable_password="EnablePass-1", host_key=HOST_KEY)
+    token = new_token(client, admin)
+    body = run(client, token, "core-sw-01", command="show vlan", timeout=999)
+    conn = FakeNetmiko.instances[-1]
+    assert body["success"] and body["output"] == "output of show vlan" and body["exit_code"] is None
+    assert conn.kwargs["device_type"] == "aruba_aoscx" and conn.kwargs["port"] == 2222
+    assert conn.kwargs["ssh_strict"] is True and conn.kwargs["system_host_keys"] is False
+    assert conn.known_hosts.strip() == f"[10.0.0.1]:2222 {HOST_KEY}"
+    assert conn.enabled is False and conn.disconnected is True
+
+
+def test_cisco_ios_first_connection_pins_and_enable_is_opt_in(client, admin, app, monkeypatch):
+    monkeypatch.setattr(netmiko, "ConnectHandler", FakeNetmiko)
+    add_device(client, admin, id="rtr-01", name="Router", host="10.0.0.254", device_type="cisco_ios",
+               username="ro", password="IosPass-123", enable_password="IosEnable-1", use_enable="on")
+    token = new_token(client, admin)
+    body = run(client, token, "rtr-01", command="show running-config")
+    conn = FakeNetmiko.instances[-1]
+    assert body["success"] and conn.kwargs["device_type"] == "cisco_ios"
+    assert conn.kwargs["ssh_strict"] is False and conn.enabled is True
+    assert app.state.db.get_device("rtr-01")["host_key"].startswith("ecdsa-sha2-nistp256 ")
+
+
+# --- WinRM ------------------------------------------------------------------------------------
+
+class FakeWinRM:
+    calls = []
+
+    def __init__(self, target, auth, **kw):
+        FakeWinRM.calls.append({"target": target, "auth": auth, **kw})
+
+    def run_ps(self, script):
+        FakeWinRM.calls[-1]["script"] = script
+        return type("R", (), {"status_code": 0, "std_out": b'[{"Name":"vm1","State":2}]', "std_err": b""})()
+
+
+def test_winrm_powershell(client, admin, monkeypatch):
+    import app.windows as win
+    monkeypatch.setattr(win.winrm, "Session", FakeWinRM)
+    add_device(client, admin, id="hv-01", name="Hyper-V", host="10.3.0.5", device_type="hyperv",
+               protocols=["winrm", "ssh"], username="CORP\\svc-ro", password="HvPass-12345")
+    token = new_token(client, admin)
+    body = run(client, token, "hv-01", command="Get-VM | ConvertTo-Json", protocol="winrm")
+    call = FakeWinRM.calls[-1]
+    assert body["success"] and body["protocol"] == "winrm" and json.loads(body["output"])[0]["Name"] == "vm1"
+    assert call["target"] == "http://10.3.0.5:5985/wsman" and call["transport"] == "ntlm"
+    assert call["auth"] == ("CORP\\svc-ro", "HvPass-12345") and call["script"] == "Get-VM | ConvertTo-Json"
+    # winrm is the default when it is the first enabled shell protocol for the type
+    assert run(client, token, "hv-01", command="hostname")["protocol"] == "winrm"
+
+
+def test_execute_protocol_must_be_enabled(client, admin):
+    add_device(client, admin, id="win-01", name="Win", host="10.3.0.9", device_type="windows",
+               protocols=["winrm"], username="u", password="p-12345678")
+    token = new_token(client, admin)
+    r = client.post("/api/devices/win-01/execute", json={"command": "x", "protocol": "ssh"}, headers=bearer(token))
+    assert r.status_code == 400
+
+
+# --- HTTPS APIs (httpx clients) ---------------------------------------------------------------
+
+def test_netbox_token_auth_and_params(client, admin, mock_api):
+    add_device(client, admin, id="netbox", name="NetBox", host="netbox.example.org", device_type="netbox",
+               protocols=["https"], api_token="nb-token-abcdef123456")
+    token = new_token(client, admin)
+    mock_api.handler = lambda req: httpx.Response(200, json={"count": 1, "results": [{"name": "sw1"}]})
+    body = api(client, token, "netbox", path="/api/dcim/devices/", params={"limit": 100, "site": ["a", "b"]})
+    req = mock_api.requests[-1]
+    assert body["success"] and body["status_code"] == 200 and body["body"]["count"] == 1
+    assert req.headers["authorization"] == "Token nb-token-abcdef123456"
+    assert str(req.url) == "https://netbox.example.org/api/dcim/devices/?limit=100&site=a&site=b"
+
+
+def test_https_rejects_writes_and_destination_override(client, admin, mock_api):
+    add_device(client, admin, id="netbox", name="NetBox", host="netbox.example.org", device_type="netbox",
+               protocols=["https"], api_token="nb-token-abcdef123456")
+    token = new_token(client, admin)
+    for payload in ({"method": "POST", "path": "/api/dcim/devices/"},
+                    {"method": "DELETE", "path": "/api/dcim/devices/1/"},
+                    {"path": "//evil.example/x"}, {"path": "https://evil.example/api/"},
+                    {"path": "/api/../../etc"}, {"path": "/api/%2e%2e/x"}):
+        r = client.post("/api/devices/netbox/request", json=payload, headers=bearer(token))
+        assert r.status_code == 422, payload
+    assert mock_api.requests == []
+    mock_api.handler = lambda req: httpx.Response(200, json={})
+    api(client, token, "netbox", path="/api/status/", headers={"Authorization": "Bearer evil"}, url="https://evil")
+    assert mock_api.requests[-1].headers["authorization"].startswith("Token ")
+    assert mock_api.requests[-1].url.host == "netbox.example.org"
+
+
+def test_netbox_next_link_accepted(client, admin, mock_api):
+    add_device(client, admin, id="netbox", name="NetBox", host="netbox.example.org", device_type="netbox",
+               protocols=["https"], api_token="nb-token-abcdef123456")
+    token = new_token(client, admin)
+    mock_api.handler = lambda req: httpx.Response(200, json={})
+    body = api(client, token, "netbox", path="https://netbox.example.org/api/dcim/devices/?limit=50&offset=50")
+    assert body["success"] and mock_api.requests[-1].url.params["offset"] == "50"
+
+
+def test_redirects_not_followed(client, admin, mock_api):
+    add_device(client, admin, id="api", name="API", host="api.example.org", device_type="generic_https",
+               protocols=["https"], api_token="tok-123456789")
+    token = new_token(client, admin)
+    mock_api.handler = lambda req: httpx.Response(302, headers={"location": "https://evil.example/"})
+    body = api(client, token, "api", path="/x")
+    assert body["status_code"] == 302 and len(mock_api.requests) == 1
+
+
+def test_vcenter_rest_session_reuse_reauth_and_logout_on_lock(client, admin, mock_api):
+    add_device(client, admin, id="vc01", name="vCenter", host="vc01.example.org", device_type="vcenter",
+               protocols=["https"], username="ro@vsphere.local", password="VcPass-777")
+    token = new_token(client, admin)
+    state = {"sid": 0, "expire_next": False}
+
+    def handler(req):
+        if req.url.path == "/api/session" and req.method == "POST":
+            assert req.headers["authorization"].startswith("Basic ")
+            state["sid"] += 1
+            return httpx.Response(201, json=f"session-{state['sid']}")
+        if req.url.path == "/api/session" and req.method == "DELETE":
+            return httpx.Response(204)
+        if state["expire_next"]:
+            state["expire_next"] = False
+            return httpx.Response(401)
+        return httpx.Response(200, json=[{"sid": req.headers["vmware-api-session-id"].replace("session-", "n")}])
+
+    mock_api.handler = handler
+    call = lambda: api(client, token, "vc01", path="/api/vcenter/vm")["body"][0]["sid"]
+    assert call() == "n1"
+    assert call() == "n1"  # session reused
+    state["expire_next"] = True
+    assert call() == "n2"  # transparently re-authenticated
+    client.post("/lock", data={"csrf": admin})
+    assert ("DELETE", "/api/session") in [(r.method, r.url.path) for r in mock_api.requests]
+
+
+def test_psm_and_unity_auth(client, admin, mock_api):
+    add_device(client, admin, id="psm", name="PSM", host="psm.example.org", device_type="pensando_psm",
+               protocols=["https"], username="ro", password="PsmPass-123")
+    add_device(client, admin, id="unity", name="Unity", host="unity.example.org", device_type="unity",
+               protocols=["https"], username="ro", password="UnityPass-1")
+    token = new_token(client, admin)
+
+    def handler(req):
+        if req.url.path == "/v1/login":
+            assert json.loads(req.content)["tenant"] == "default"
+            return httpx.Response(200, headers={"set-cookie": "sid=psm-sid; Path=/"})
+        return httpx.Response(200, json={"ok": True})
+
+    mock_api.handler = handler
+    assert api(client, token, "psm", path="/configs/workload/v1/workloads")["success"]
+    assert api(client, token, "unity", path="/api/types/pool/instances")["success"]
+    psm_req, unity_req = mock_api.requests[1], mock_api.requests[2]
+    assert "sid=psm-sid" in psm_req.headers["cookie"]
+    assert unity_req.headers["x-emc-rest-client"] == "true" and unity_req.headers["authorization"].startswith("Basic")
+
+
+def test_secret_echo_scrubbed_from_api_body(client, admin, mock_api):
+    add_device(client, admin, id="api", name="API", host="api.example.org", device_type="generic_https",
+               protocols=["https"], api_token="tok-SECRET-1234")
+    token = new_token(client, admin)
+    mock_api.handler = lambda req: httpx.Response(200, json={"echo": req.headers["authorization"]})
+    assert "tok-SECRET-1234" not in json.dumps(api(client, token, "api", path="/whoami"))
+
+
+# --- HTTPS APIs (vendor libraries) ------------------------------------------------------------
+
+class FakeRedfish:
+    instances = []
+
+    def __init__(self, **kw):
+        self.kw, self.logged_in, self.logged_out, self.gets = kw, None, False, []
+        FakeRedfish.instances.append(self)
+
+    def login(self, auth): self.logged_in = auth
+    def logout(self): self.logged_out = True
+
+    def get(self, path, args=None):
+        self.gets.append((path, args))
+        resp = type("R", (), {})()
+        resp.status, resp.text = 200, json.dumps({"Model": "ProLiant DL380 Gen10", "SerialNumber": "CZ123"})
+        resp.getheaders = lambda: {"Content-Type": "application/json"}
+        return resp
+
+
+def test_ilo_via_hpe_library(client, admin, monkeypatch):
+    import redfish
+    monkeypatch.setattr(redfish, "RedfishClient", FakeRedfish)
+    add_device(client, admin, id="ilo-01", name="iLO", host="10.2.0.10", device_type="ilo",
+               protocols=["https"], username="ro", password="IloPass-123")
+    token = new_token(client, admin)
+    body = api(client, token, "ilo-01", path="/redfish/v1/Systems/1", params={"$expand": "."})
+    rf = FakeRedfish.instances[-1]
+    assert body["success"] and body["body"]["Model"].startswith("ProLiant")
+    assert rf.kw == {"base_url": "https://10.2.0.10", "username": "ro", "password": "IloPass-123"}
+    assert rf.logged_in == "session" and rf.gets == [("/redfish/v1/Systems/1", {"$expand": "."})]
+    api(client, token, "ilo-01", path="/redfish/v1/Chassis")
+    assert len(FakeRedfish.instances) == 1  # session reused
+    client.post("/lock", data={"csrf": admin})
+    assert rf.logged_out
+
+
+class FakeAosCx:
+    instances = []
+
+    def __init__(self, ip, api):
+        self.ip, self.api, self.opened, self.closed, self.requests = ip, api, None, False, []
+        self.s = type("S", (), {"cookies": {"id": "cx-session-cookie"}})()
+        FakeAosCx.instances.append(self)
+
+    def open(self, username, password): self.opened = (username, password)
+    def close(self): self.closed = True
+
+    def request(self, op, path, params=None):
+        self.requests.append((op, path, params))
+        return type("R", (), {"status_code": 200, "headers": {"content-type": "application/json"},
+                              "text": json.dumps({"platform_name": "10000"})})()
+
+
+def test_aruba_cx_via_pyaoscx(client, admin, monkeypatch):
+    import pyaoscx.session
+    monkeypatch.setattr(pyaoscx.session, "Session", FakeAosCx)
+    add_device(client, admin, id="cx-01", name="CX", host="10.0.0.1", device_type="aruba_cx",
+               protocols=["https"], base_url="https://10.0.0.1/rest/v10.09", username="ro", password="CxPass-123")
+    token = new_token(client, admin)
+    body = api(client, token, "cx-01", path="/system", params={"depth": 1})
+    s = FakeAosCx.instances[-1]
+    assert body["body"]["platform_name"] == "10000"
+    api(client, token, "cx-01", path="/system/interfaces/1%2F1%2F1/lldp_neighbors", params={"depth": 2})
+    assert s.requests[-1] == ("GET", "system/interfaces/1%2F1%2F1/lldp_neighbors", {"depth": 2})
+    assert (s.ip, s.api, s.opened) == ("10.0.0.1", "10.09", ("ro", "CxPass-123"))
+    assert s.requests[0] == ("GET", "system", {"depth": 1})
+    client.post("/lock", data={"csrf": admin})
+    assert s.closed
+
+
+class FakeProxmox:
+    instances = []
+
+    def __init__(self, **kw):
+        self.kw, self.paths = kw, []
+        FakeProxmox.instances.append(self)
+
+    def get(self, path, **params):
+        self.paths.append((path, params))
+        return [{"node": "pve01", "status": "online"}]
+
+
+def test_proxmox_via_proxmoxer_token(client, admin, monkeypatch):
+    import proxmoxer
+    monkeypatch.setattr(proxmoxer, "ProxmoxAPI", FakeProxmox)
+    add_device(client, admin, id="pve", name="PVE", host="pve.example.org", device_type="proxmox",
+               protocols=["https"], base_url="https://pve.example.org:8006", api_token="ro@pve!agent=0000-1111")
+    token = new_token(client, admin)
+    body = api(client, token, "pve", path="/api2/json/nodes", params={"type": "node"})
+    p = FakeProxmox.instances[-1]
+    assert body["body"] == {"data": [{"node": "pve01", "status": "online"}]}
+    assert p.kw["user"] == "ro@pve" and p.kw["token_name"] == "agent" and p.kw["token_value"] == "0000-1111"
+    assert p.kw["port"] == 8006 and p.kw["verify_ssl"] is False
+    assert p.paths == [("/nodes", {"type": "node"})]
+
+
+# --- vSphere ----------------------------------------------------------------------------------
+
+def test_vsphere_query(client, admin, app, monkeypatch):
+    add_device(client, admin, id="vc01", name="vCenter", host="vc01.example.org", device_type="vcenter",
+               protocols=["https", "vsphere"], username="ro@vsphere.local", password="VcPass-777")
+    token = new_token(client, admin)
+    gw = app.state.vsphere
+    calls = {}
+    monkeypatch.setattr(gw, "_si", lambda *a, **k: "si")
+
+    def retrieve(si, obj_type, props, moref, limit):
+        from pyVmomi import vim
+        calls.update(type=obj_type.__name__, props=props, limit=limit)
+        hw = vim.host.HardwareInfo(memorySize=512, systemInfo=vim.host.SystemInfo(vendor="HPE", model="DL380"))
+        return [{"moref": "host-1", "type": "HostSystem", "missing": [],
+                 "properties": {"name": "esx01", "summary.hardware": hw, "datastore": [vim.Datastore("ds-9")]}}]
+
+    monkeypatch.setattr(gw, "_retrieve", retrieve)
+    body = client.post("/api/devices/vc01/vsphere/query", headers=bearer(token),
+                       json={"type": "HostSystem", "properties": ["name", "summary.hardware", "datastore"],
+                             "limit": 10}).json()
+    props = body["objects"][0]["properties"]
+    assert body["success"] and props["name"] == "esx01"
+    assert props["summary.hardware"]["systemInfo"]["model"] == "DL380"
+    assert props["datastore"] == ["Datastore:ds-9"]
+    assert calls == {"type": "vim.HostSystem", "props": ["name", "summary.hardware", "datastore"], "limit": 10}
+    for bad in ({"type": "ServiceInstance", "properties": ["content"]},
+                {"type": "HostSystem", "properties": ["name; rm"]},
+                {"type": "__import__", "properties": ["name"]}):
+        assert client.post("/api/devices/vc01/vsphere/query", json=bad, headers=bearer(token)).status_code == 422
+
+
+def test_esxi_defaults_to_vsphere(client, admin):
+    add_device(client, admin, id="esx01", name="ESXi 1", host="10.4.0.11", device_type="esxi",
+               username="ro", password="EsxPass-123")
+    token = new_token(client, admin)
+    d = client.get("/api/devices/esx01", headers=bearer(token)).json()
+    assert d["protocols"] == ["vsphere"] and d["base_url"] == "https://10.4.0.11"

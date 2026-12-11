@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="narrow">
+  <h1>Create credential store</h1>
+  <p>Choose a master passphrase. It derives the encryption key (Argon2id) and is never stored.
+     If it is lost, the stored credentials cannot be recovered.</p>
+  <p class="hint">At least {{ min_len }} characters. A sentence of several words works well; numeric PINs are refused
+     because a stolen database could be brute-forced offline.</p>
+  <form method="post" action="/setup">
+    <label>Passphrase <input type="password" name="passphrase" required minlength="{{ min_len }}" autocomplete="new-password" autofocus></label>
+    <label>Confirm <input type="password" name="confirm" required autocomplete="new-password"></label>
+    <button type="submit">Create and unlock</button>
+  </form>
+</section>
+{% endblock %}

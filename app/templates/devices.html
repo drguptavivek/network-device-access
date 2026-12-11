@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}Devices · Credential Gateway{% endblock %}
+{% block content %}
+<div class="bar"><h1>Devices</h1><a class="button" href="/admin/devices/new">Add device</a></div>
+{% if not devices %}<p>No devices registered yet.</p>{% else %}
+<table>
+  <thead><tr><th>ID</th><th>Name</th><th>Host</th><th>Type</th><th>Access</th><th>SSH host key</th><th>Status</th><th></th></tr></thead>
+  <tbody>
+  {% for d in devices %}
+    <tr id="row-{{ d.id }}">
+      <td><code>{{ d.id }}</code></td>
+      <td>{{ d.name }}</td>
+      <td>{{ d.host }}</td>
+      <td>{{ DEVICE_TYPES[d.device_type].label }}{% if d.platform %}<br><small>{{ d.platform }}</small>{% endif %}</td>
+      <td>{% for p in protocols_of(d) %}<span class="tag">{{ PROTOCOL_LABELS[p] }}</span>{% endfor %}</td>
+      <td>{% if 'ssh' in protocols_of(d) %}
+            {% if d.host_key %}<small title="{{ d.host_key }}">{{ fingerprint(d.host_key) }}</small>
+            {% else %}<small>pinned on first connection</small>{% endif %}
+          {% else %}—{% endif %}</td>
+      <td>{{ "Enabled" if d.enabled else "Disabled" }}</td>
+      <td class="actions">
+        <button class="small" hx-post="/admin/devices/{{ d.id }}/test" hx-target="#out-{{ d.id }}" hx-indicator="#out-{{ d.id }}">Test</button>
+        <a class="button small" href="/admin/devices/{{ d.id }}/edit">Edit</a>
+        <form method="post" action="/admin/devices/{{ d.id }}/delete" hx-confirm="Delete {{ d.id }} and its credentials?" hx-boost="true">
+          <input type="hidden" name="csrf" value="{{ csrf }}"><button class="small danger">Delete</button>
+        </form>
+      </td>
+    </tr>
+    <tr class="out"><td colspan="8"><div id="out-{{ d.id }}"></div></td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,29 @@
+[project]
+name = "credential-gateway"
+version = "0.1.0"
+description = "Local encrypted credential store and authenticated command gateway for infrastructure agents"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.167.0",
+    "httpx>=0.29.0",
+    "jinja2>=3.1.6",
+    "netmiko>=4.8.0",
+    "paramiko>=5.1.0",
+    "proxmoxer>=2.3.0",
+    "pyaoscx>=2.6.0",
+    "pynacl>=1.6.2",
+    "python-ilorest-library>=7.5.0.0",
+    "python-multipart>=0.0.34",
+    "pyvmomi>=9.1.2.0",
+    "pywinrm>=0.5.0",
+    "uvicorn[standard]>=0.56.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

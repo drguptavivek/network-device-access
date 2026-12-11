@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="htmx-config" content='{"includeIndicatorStyles": false, "allowEval": false, "allowScriptTags": false}'>
+  <title>{% block title %}Credential Gateway{% endblock %}</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/htmx.min.js" defer></script>
+</head>
+<body {% if csrf %}hx-headers='{"X-CSRF-Token": "{{ csrf }}"}'{% endif %}>
+<header>
+  <strong>Credential Gateway</strong>
+  {% if csrf %}
+  <nav>
+    <a href="/admin/devices">Devices</a>
+    <a href="/admin/tokens">Agent tokens</a>
+    <a href="/admin/audit">Audit log</a>
+  </nav>
+  <form method="post" action="/lock" class="lock">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button type="submit" class="danger">Lock</button>
+  </form>
+  {% else %}
+  <span class="state">{{ "Unlocked" if unlocked else "Locked" }}</span>
+  {% endif %}
+</header>
+<main>
+  {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+  {% block content %}{% endblock %}
+</main>
+</body>
+</html>

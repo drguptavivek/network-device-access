@@ -1,0 +1,448 @@
+"""FastAPI application factory: agent REST API + minimal admin UI (plain HTTP on localhost)."""
+
+from __future__ import annotations
+
+import hmac
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import httpx
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from typing import Literal
+
+from pydantic import BaseModel, Field, field_validator
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from . import crypto, windows
+from .config import Settings
+from .db import Database
+from .devices import (COMMON_PLATFORMS, DEVICE_TYPES, PROTOCOL_LABELS, SECRET_FIELDS, ValidationError,
+                      host_key_fingerprint, load_secrets, merge_secrets, protocols_of, public_view, redact,
+                      validate_device)
+from .http_api import HttpGateway, RequestRejected, classify_http_error
+from .ssh import ConnectionRegistry, SSHExecutor
+from .vault import AgentToken, BadPassphrase, NotInitialized, RateLimited, Vault
+from .vsphere import QueryRejected, VSphereGateway
+
+HERE = Path(__file__).parent
+ADMIN_COOKIE = "cg_admin"
+
+
+# --- request models ----------------------------------------------------------------------
+
+class ExecuteRequest(BaseModel):
+    command: str = Field(min_length=1, max_length=4096)
+    timeout: int = Field(default=30, ge=1)
+    protocol: Literal["ssh", "winrm"] | None = None  # default: first enabled (winrm on Windows types)
+
+    @field_validator("command")
+    @classmethod
+    def single_line(cls, v: str) -> str:
+        if any(c in v for c in "\r\n\x00"):
+            raise ValueError("command must be a single line")
+        return v.strip()
+
+
+class ApiRequest(BaseModel):
+    method: str = "GET"
+    path: str = Field(min_length=1, max_length=4096)
+    params: dict | None = None
+    timeout: int = Field(default=30, ge=1)
+
+
+class VSphereQuery(BaseModel):
+    type: str
+    properties: list[str]
+    moref: str | None = None
+    limit: int = Field(default=500, ge=1, le=5000)
+    timeout: int = Field(default=60, ge=1)
+
+
+class AdminRedirect(Exception):
+    pass
+
+
+def create_app(settings: Settings | None = None, http_transport: httpx.BaseTransport | None = None) -> FastAPI:
+    settings = settings or Settings.from_env()
+    db = Database(settings.db_path)
+    vault = Vault(settings, db)
+    registry = ConnectionRegistry()
+
+    def pin_host_key(device_id: str, key_line: str) -> None:
+        db.set_host_key(device_id, key_line)
+        db.audit(actor="gateway", action="ssh.hostkey.pinned", device_id=device_id, success=True,
+                 detail=host_key_fingerprint(key_line))
+
+    ssh = SSHExecutor(settings.data_dir, settings.max_output_bytes, registry, pin_host_key)
+    http = HttpGateway(settings.max_output_bytes, verify_tls=settings.verify_tls, transport=http_transport)
+    vsphere = VSphereGateway(settings.max_output_bytes, verify_tls=settings.verify_tls)
+    for cb in (registry.close_all, http.close_all, vsphere.close_all):
+        vault.on_lock(cb)
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        yield
+        vault.lock()  # log out of device sessions on shutdown
+
+    app = FastAPI(title="Credential Gateway", version="0.1.0", lifespan=lifespan,
+                  docs_url=None, redoc_url=None, openapi_url="/api/openapi.json")
+    app.state.settings, app.state.db, app.state.vault = settings, db, vault
+    app.state.ssh, app.state.http, app.state.vsphere = ssh, http, vsphere
+    templates = Jinja2Templates(directory=HERE / "templates")
+    templates.env.globals.update(DEVICE_TYPES=DEVICE_TYPES, PROTOCOL_LABELS=PROTOCOL_LABELS,
+                                 protocols_of=protocols_of)
+    app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
+
+    # --- middleware ------------------------------------------------------------------------
+    @app.middleware("http")
+    async def security(request: Request, call_next):
+        # Cross-site form posts (e.g. a malicious page trying to run first-time setup).
+        origin = request.headers.get("origin")
+        if request.method == "POST" and origin and origin != "null":
+            if urlsplit(origin).netloc != request.headers.get("host"):
+                return JSONResponse({"detail": "Cross-origin request refused"}, status_code=403)
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        if not request.url.path.startswith("/static"):
+            response.headers["Cache-Control"] = "no-store"
+        if not request.url.path.startswith("/api"):
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'")
+            response.headers["X-Frame-Options"] = "DENY"
+        return response
+
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_hosts)
+
+    # --- agent authentication ----------------------------------------------------------------
+    def agent(request: Request) -> AgentToken:
+        if not vault.unlocked:
+            raise HTTPException(503, "Gateway is locked")
+        header = request.headers.get("authorization", "")
+        scheme, _, raw = header.partition(" ")
+        token = vault.authenticate(raw.strip()) if scheme.lower() == "bearer" else None
+        if token is None:
+            raise HTTPException(401, "Invalid or expired token", headers={"WWW-Authenticate": "Bearer"})
+        return token
+
+    def device_for(token: AgentToken, device_id: str, protocol: str | None = None) -> dict:
+        device = db.get_device(device_id)
+        if not device or not device["enabled"] or not token.allows(device_id):
+            raise HTTPException(404, "Device not found or not permitted for this token")
+        if protocol and protocol not in protocols_of(device):
+            raise HTTPException(400, f"Device {device_id} does not have {PROTOCOL_LABELS[protocol]} enabled")
+        return device
+
+    def secrets_for(device: dict) -> dict:
+        return load_secrets(vault.key(), device)
+
+    # --- agent API ---------------------------------------------------------------------------
+    @app.get("/api/status")
+    def status(request: Request):
+        header = request.headers.get("authorization", "")
+        raw = header[7:].strip() if header.lower().startswith("bearer ") else None
+        token = vault.authenticate(raw) if raw else None
+        return {
+            "initialized": vault.initialized,
+            "locked": not vault.unlocked,
+            "token_valid": bool(token) if raw else None,
+            "token_expires_at": token.expires_at.isoformat() if token else None,
+        }
+
+    @app.get("/api/devices")
+    def list_devices(token: AgentToken = Depends(agent)):
+        return [public_view(d) for d in db.list_devices() if d["enabled"] and token.allows(d["id"])]
+
+    @app.get("/api/devices/{device_id}")
+    def get_device(device_id: str, token: AgentToken = Depends(agent)):
+        return public_view(device_for(token, device_id), detail=True)
+
+    @app.post("/api/devices/{device_id}/execute")
+    def execute(device_id: str, body: ExecuteRequest, token: AgentToken = Depends(agent)):
+        device = device_for(token, device_id)
+        enabled = protocols_of(device)
+        protocol = body.protocol or next((p for p in enabled if p in ("ssh", "winrm")), "ssh")
+        device_for(token, device_id, protocol)  # 400 if that protocol is not enabled
+        secrets = secrets_for(device)
+        timeout = min(body.timeout, settings.max_timeout)
+        start = time.monotonic()
+        if protocol == "ssh":
+            result = ssh.execute(device, secrets, body.command, timeout)
+        else:
+            result = windows.execute(device, secrets, body.command, timeout, settings.max_output_bytes)
+        ms = int((time.monotonic() - start) * 1000)
+        db.audit(actor=token.actor, action=f"{protocol}.execute", device_id=device_id,
+                 detail=redact(body.command, secrets), success=result.success, duration_ms=ms,
+                 error=result.error_type)
+        return {"device_id": device_id, "protocol": protocol, "success": result.success, "output": result.output,
+                "error": result.error, "error_type": result.error_type, "exit_code": result.exit_code,
+                "truncated": result.truncated, "duration_ms": ms}
+
+    @app.post("/api/devices/{device_id}/request")
+    def api_request(device_id: str, body: ApiRequest, token: AgentToken = Depends(agent)):
+        device = device_for(token, device_id, "https")
+        secrets = secrets_for(device)
+        timeout = min(body.timeout, settings.max_timeout)
+        start = time.monotonic()
+        detail = redact(f"{body.method.upper()} {body.path}", secrets)
+        try:
+            resp = http.request(device, secrets, body.method, body.path, body.params, timeout)
+            error = error_type = None
+            success = resp["status_code"] < 400
+        except RequestRejected as exc:
+            db.audit(actor=token.actor, action="api.request", device_id=device_id, detail=detail,
+                     success=False, error="rejected")
+            raise HTTPException(422, str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            resp = {"status_code": None, "headers": {}, "body": None, "truncated": False}
+            error, error_type, success = redact(f"{type(exc).__name__}: {exc}", secrets), classify_http_error(exc), False
+        ms = int((time.monotonic() - start) * 1000)
+        db.audit(actor=token.actor, action="api.request", device_id=device_id, detail=detail,
+                 success=success, duration_ms=ms, error=error_type or (None if success else f"http_{resp['status_code']}"))
+        return {"device_id": device_id, "success": success, **resp, "error": error,
+                "error_type": error_type, "duration_ms": ms}
+
+    @app.post("/api/devices/{device_id}/vsphere/query")
+    def vsphere_query(device_id: str, body: VSphereQuery, token: AgentToken = Depends(agent)):
+        device = device_for(token, device_id, "vsphere")
+        secrets = secrets_for(device)
+        start = time.monotonic()
+        detail = f"{body.type} [{','.join(body.properties)[:500]}]" + (f" moref={body.moref}" if body.moref else "")
+        try:
+            result = vsphere.query(device, secrets, body.type, body.properties, body.moref, body.limit,
+                                   min(body.timeout, settings.max_timeout))
+            error = error_type = None
+            success = True
+        except QueryRejected as exc:
+            db.audit(actor=token.actor, action="vsphere.query", device_id=device_id, detail=detail,
+                     success=False, error="rejected")
+            raise HTTPException(422, str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            vsphere.forget(device_id)
+            result = {"count": 0, "objects": [], "truncated": False}
+            msg = getattr(exc, "msg", None) or str(exc)
+            error, success = redact(f"{type(exc).__name__}: {msg}", secrets), False
+            error_type = "auth_failed" if "InvalidLogin" in type(exc).__name__ else "error"
+        ms = int((time.monotonic() - start) * 1000)
+        db.audit(actor=token.actor, action="vsphere.query", device_id=device_id, detail=detail,
+                 success=success, duration_ms=ms, error=error_type)
+        return {"device_id": device_id, "success": success, **result, "error": error,
+                "error_type": error_type, "duration_ms": ms}
+
+    # --- admin authentication ---------------------------------------------------------------
+    @app.exception_handler(AdminRedirect)
+    async def _to_unlock(request: Request, _exc: AdminRedirect):
+        target = "/unlock" if vault.initialized else "/setup"
+        if request.headers.get("hx-request"):
+            return Response(status_code=204, headers={"HX-Redirect": target})
+        return RedirectResponse(target, status_code=303)
+
+    async def admin(request: Request):
+        session = vault.admin_session(request.cookies.get(ADMIN_COOKIE))
+        if session is None:
+            raise AdminRedirect()
+        if request.method == "POST":
+            sent = request.headers.get("x-csrf-token") or (await request.form()).get("csrf", "")
+            if not hmac.compare_digest(str(sent), session.csrf):
+                raise HTTPException(403, "CSRF check failed")
+        request.state.csrf = session.csrf
+        return session
+
+    def page(request: Request, name: str, status_code: int = 200, **ctx):
+        ctx.setdefault("csrf", getattr(request.state, "csrf", None))
+        ctx.setdefault("unlocked", vault.unlocked)
+        return templates.TemplateResponse(request, name, ctx, status_code=status_code)
+
+    def login_response(sid: str) -> RedirectResponse:
+        resp = RedirectResponse("/admin/devices", status_code=303)
+        resp.set_cookie(ADMIN_COOKIE, sid, httponly=True, samesite="strict", path="/")
+        return resp
+
+    # --- setup / unlock / lock ---------------------------------------------------------------
+    @app.get("/")
+    def root():
+        return RedirectResponse("/admin/devices" if vault.unlocked else "/unlock", status_code=303)
+
+    @app.get("/setup", response_class=HTMLResponse)
+    def setup_form(request: Request):
+        if vault.initialized:
+            return RedirectResponse("/unlock", status_code=303)
+        return page(request, "setup.html", min_len=settings.min_passphrase_length)
+
+    @app.post("/setup")
+    async def setup(request: Request):
+        form = await request.form()
+        passphrase, confirm = str(form.get("passphrase", "")), str(form.get("confirm", ""))
+        try:
+            if passphrase != confirm:
+                raise BadPassphrase("Passphrases do not match")
+            sid = vault.initialize(passphrase)
+        except BadPassphrase as exc:
+            return page(request, "setup.html", 400, error=str(exc), min_len=settings.min_passphrase_length)
+        db.audit(actor="admin", action="setup", success=True)
+        return login_response(sid)
+
+    @app.get("/unlock", response_class=HTMLResponse)
+    def unlock_form(request: Request):
+        if not vault.initialized:
+            return RedirectResponse("/setup", status_code=303)
+        return page(request, "unlock.html")
+
+    @app.post("/unlock")
+    async def unlock(request: Request):
+        form = await request.form()
+        was_unlocked = vault.unlocked
+        try:
+            sid = vault.unlock(str(form.get("passphrase", "")))
+        except NotInitialized:
+            return RedirectResponse("/setup", status_code=303)
+        except RateLimited as exc:
+            return page(request, "unlock.html", 429, error=str(exc))
+        except BadPassphrase as exc:
+            db.audit(actor="admin", action="unlock", success=False, error="bad_passphrase")
+            return page(request, "unlock.html", 401, error=str(exc))
+        db.audit(actor="admin", action="admin.login" if was_unlocked else "unlock", success=True)
+        return login_response(sid)
+
+    @app.post("/lock")
+    def lock(_s=Depends(admin)):
+        vault.lock()
+        db.audit(actor="admin", action="lock", success=True)
+        resp = RedirectResponse("/unlock", status_code=303)
+        resp.headers["HX-Redirect"] = "/unlock"
+        resp.delete_cookie(ADMIN_COOKIE, path="/")
+        return resp
+
+    # --- devices -----------------------------------------------------------------------------
+    def form_dict(form) -> dict:
+        data = {k: form.get(k) for k in form.keys()}
+        data["protocols"] = form.getlist("protocols")
+        return data
+
+    @app.get("/admin/devices", response_class=HTMLResponse)
+    def devices_page(request: Request, _s=Depends(admin)):
+        return page(request, "devices.html", devices=db.list_devices(), fingerprint=_fp)
+
+    @app.get("/admin/devices/new", response_class=HTMLResponse)
+    def new_device(request: Request, _s=Depends(admin)):
+        return page(request, "device_form.html", device={"enabled": 1, "port": 22, "protocols": ""},
+                    stored=set(), platforms=COMMON_PLATFORMS, is_new=True)
+
+    @app.post("/admin/devices")
+    async def create_device(request: Request, _s=Depends(admin)):
+        form = await request.form()
+        raw = form_dict(form)
+        try:
+            data = validate_device(raw)
+            if db.get_device(data["id"]):
+                raise ValidationError(f"Device ID {data['id']!r} already exists")
+        except ValidationError as exc:
+            return page(request, "device_form.html", 400, device=raw, stored=set(), error=str(exc),
+                        platforms=COMMON_PLATFORMS, is_new=True)
+        secrets = merge_secrets({}, raw)
+        db.insert_device(data, crypto.encrypt_secrets(vault.key(), data["id"], secrets))
+        db.audit(actor="admin", action="device.create", device_id=data["id"], success=True)
+        return RedirectResponse("/admin/devices", status_code=303)
+
+    @app.get("/admin/devices/{device_id}/edit", response_class=HTMLResponse)
+    def edit_device(request: Request, device_id: str, _s=Depends(admin)):
+        device = db.get_device(device_id) or _not_found()
+        stored = {k for k in load_secrets(vault.key(), device)}
+        return page(request, "device_form.html", device=device, stored=stored, platforms=COMMON_PLATFORMS,
+                    is_new=False)
+
+    @app.post("/admin/devices/{device_id}")
+    async def update_device(request: Request, device_id: str, _s=Depends(admin)):
+        existing = db.get_device(device_id) or _not_found()
+        form = await request.form()
+        raw = form_dict(form)
+        old = load_secrets(vault.key(), existing)
+        try:
+            data = validate_device(raw, existing=existing)
+        except ValidationError as exc:
+            return page(request, "device_form.html", 400, device={**existing, **raw, "id": device_id},
+                        stored=set(old), error=str(exc), platforms=COMMON_PLATFORMS, is_new=False)
+        secrets = merge_secrets(old, raw)
+        http.forget(device_id)
+        vsphere.forget(device_id)
+        db.update_device(device_id, data, crypto.encrypt_secrets(vault.key(), device_id, secrets))
+        changed = sorted(f for f in SECRET_FIELDS if old.get(f) != secrets.get(f))
+        db.audit(actor="admin", action="device.update", device_id=device_id, success=True,
+                 detail=f"credentials changed: {', '.join(changed)}" if changed else None)
+        return RedirectResponse("/admin/devices", status_code=303)
+
+    @app.post("/admin/devices/{device_id}/delete")
+    def delete_device(device_id: str, _s=Depends(admin)):
+        http.forget(device_id)
+        vsphere.forget(device_id)
+        db.delete_device(device_id)
+        db.audit(actor="admin", action="device.delete", device_id=device_id, success=True)
+        return RedirectResponse("/admin/devices", status_code=303)
+
+    @app.post("/admin/devices/{device_id}/test", response_class=HTMLResponse)
+    def test_device(request: Request, device_id: str, _s=Depends(admin)):
+        device = db.get_device(device_id) or _not_found()
+        secrets = load_secrets(vault.key(), device)
+        results = []
+        for proto in protocols_of(device):
+            try:
+                if proto in ("ssh", "winrm"):
+                    r = ssh.test(device, secrets) if proto == "ssh" else windows.test(device, secrets)
+                    ok, msg = r.success, r.output or r.error
+                elif proto == "https":
+                    ok, msg = http.test(device, secrets)
+                else:
+                    ok, msg = vsphere.test(device, secrets)
+            except Exception as exc:  # noqa: BLE001
+                ok, msg = False, redact(f"{type(exc).__name__}: {getattr(exc, 'msg', None) or exc}", secrets)
+            results.append((PROTOCOL_LABELS[proto], ok, msg))
+        db.audit(actor="admin", action="device.test", device_id=device_id, success=all(r[1] for r in results))
+        return page(request, "partials/test_result.html", results=results)
+
+    # --- tokens -------------------------------------------------------------------------------
+    @app.get("/admin/tokens", response_class=HTMLResponse)
+    def tokens_page(request: Request, _s=Depends(admin)):
+        return page(request, "tokens.html", tokens=vault.list_tokens(), devices=db.list_devices(),
+                    default_ttl=settings.default_token_ttl_minutes, max_ttl=settings.max_token_ttl_minutes)
+
+    @app.post("/admin/tokens", response_class=HTMLResponse)
+    async def create_token(request: Request, _s=Depends(admin)):
+        form = await request.form()
+        try:
+            ttl = int(form.get("ttl_minutes") or settings.default_token_ttl_minutes)
+        except ValueError:
+            ttl = settings.default_token_ttl_minutes
+        device_ids = [d for d in form.getlist("device_ids") if db.get_device(d)]
+        raw, token = vault.create_token(str(form.get("name", "")), ttl, device_ids or None)
+        db.audit(actor="admin", action="token.create", success=True,
+                 detail=f"{token.id}:{token.name} devices={','.join(device_ids) or 'all'} expires={token.expires_at:%Y-%m-%d %H:%M}Z")
+        base = str(request.base_url).rstrip("/")
+        return page(request, "token_created.html", token=token, raw=raw, base_url=base)
+
+    @app.post("/admin/tokens/{token_id}/revoke")
+    def revoke_token(token_id: str, _s=Depends(admin)):
+        ok = vault.revoke_token(token_id)
+        db.audit(actor="admin", action="token.revoke", detail=token_id, success=ok)
+        return RedirectResponse("/admin/tokens", status_code=303)
+
+    # --- audit --------------------------------------------------------------------------------
+    @app.get("/admin/audit", response_class=HTMLResponse)
+    def audit_page(request: Request, page_no: int = 1, _s=Depends(admin)):
+        page_no = max(page_no, 1)
+        entries = db.list_audit(limit=101, offset=(page_no - 1) * 100)
+        return page(request, "audit.html", entries=entries[:100], page_no=page_no, has_next=len(entries) > 100)
+
+    return app
+
+
+def _fp(host_key: str | None) -> str | None:
+    return host_key_fingerprint(host_key) if host_key else None
+
+
+def _not_found():
+    raise HTTPException(404, "Device not found")

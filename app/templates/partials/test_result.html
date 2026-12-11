@@ -1,0 +1,5 @@
+<ul class="results">
+{% for label, ok, msg in results %}
+  <li class="{{ 'ok' if ok else 'fail' }}"><strong>{{ label }}:</strong> {{ "OK" if ok else "FAILED" }} — {{ msg }}</li>
+{% endfor %}
+</ul>

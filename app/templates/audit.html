@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block title %}Audit log · Credential Gateway{% endblock %}
+{% block content %}
+<h1>Audit log</h1>
+<table class="audit">
+  <thead><tr><th>Time (UTC)</th><th>Actor</th><th>Action</th><th>Device</th><th>Detail</th><th>Result</th><th>ms</th></tr></thead>
+  <tbody>
+  {% for e in entries %}
+  <tr class="{{ 'ok' if e.success else 'fail' }}">
+    <td>{{ e.ts }}</td><td>{{ e.actor }}</td><td>{{ e.action }}</td><td>{{ e.device_id or '' }}</td>
+    <td><code>{{ e.detail or '' }}</code></td>
+    <td>{{ 'ok' if e.success else ('failed' ~ (': ' ~ e.error if e.error else '')) }}</td>
+    <td>{{ e.duration_ms if e.duration_ms is not none else '' }}</td>
+  </tr>
+  {% else %}<tr><td colspan="7">No entries.</td></tr>{% endfor %}
+  </tbody>
+</table>
+<div class="bar">
+  {% if page_no > 1 %}<a href="?page_no={{ page_no - 1 }}">← Newer</a>{% endif %}
+  {% if has_next %}<a href="?page_no={{ page_no + 1 }}">Older →</a>{% endif %}
+</div>
+{% endblock %}

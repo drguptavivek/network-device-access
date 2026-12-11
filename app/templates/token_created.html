@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Token created</h1>
+<p class="warn">Copy this token now. It is not stored and cannot be shown again.</p>
+<p>Name: <strong>{{ token.name }}</strong> · expires {{ token.expires_at.strftime('%Y-%m-%d %H:%M') }} UTC ·
+   devices: {{ token.device_ids|sort|join(', ') if token.device_ids else 'all' }}</p>
+<pre class="secret">export GATEWAY_URL={{ base_url }}
+export GATEWAY_TOKEN={{ raw }}</pre>
+<p><a href="/admin/tokens">Back to tokens</a></p>
+{% endblock %}

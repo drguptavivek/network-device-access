@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}Agent tokens · Credential Gateway{% endblock %}
+{% block content %}
+<h1>Agent tokens</h1>
+<p class="hint">Tokens are held in memory only. Locking or restarting the gateway invalidates all of them.</p>
+<form method="post" action="/admin/tokens" class="grid">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <fieldset>
+    <legend>New token</legend>
+    <label>Name <input name="name" required placeholder="claude-vlan-audit"></label>
+    <label>Lifetime (minutes) <input name="ttl_minutes" type="number" min="1" max="{{ max_ttl }}" value="{{ default_ttl }}"></label>
+    <label>Restrict to devices <small>(none selected = all devices)</small>
+      <select name="device_ids" multiple size="{{ [devices|length, 8]|min or 1 }}">
+        {% for d in devices %}<option value="{{ d.id }}">{{ d.id }} — {{ d.name }}</option>{% endfor %}
+      </select>
+    </label>
+    <button type="submit">Generate token</button>
+  </fieldset>
+</form>
+
+<h2>Active tokens</h2>
+{% if not tokens %}<p>No active tokens.</p>{% else %}
+<table>
+  <thead><tr><th>ID</th><th>Name</th><th>Created (UTC)</th><th>Expires (UTC)</th><th>Devices</th><th></th></tr></thead>
+  <tbody>
+  {% for t in tokens %}
+  <tr>
+    <td><code>{{ t.id }}</code></td><td>{{ t.name }}</td>
+    <td>{{ t.created_at.strftime('%Y-%m-%d %H:%M') }}</td><td>{{ t.expires_at.strftime('%Y-%m-%d %H:%M') }}</td>
+    <td>{{ t.device_ids|sort|join(', ') if t.device_ids else 'all' }}</td>
+    <td><form method="post" action="/admin/tokens/{{ t.id }}/revoke">
+      <input type="hidden" name="csrf" value="{{ csrf }}"><button class="small danger">Revoke</button></form></td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+{% endblock %}
