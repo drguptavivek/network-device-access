@@ -180,6 +180,21 @@ The gateway serves plain HTTP on `127.0.0.1` only. Do not bind it to another int
 Run the gateway as its own system user, as the systemd unit does. Otherwise an agent running as the same user
 could read the process memory or tamper with the database.
 
+## Tested against
+
+Besides the unit tests (with mocked devices), the gateway has been run end to end against:
+
+* a real OpenSSH server (Linux): exec and persistent shell sessions, the browser terminal and `cgw term`;
+* VMware **vcsim** as vCenter and as ESXi (vSphere API);
+* **FakeNOS** Cisco IOS and Arista EOS (SSH CLI, `enable`, Genie parsing);
+* OpenStack **sushy-tools** as a Redfish BMC.
+
+[lab/](lab/README.md) has scripts that start these emulators and register them, so you can try the
+gateway (or a home lab setup) without real hardware, and a test of awkward commands: quotes, `$`, `:`,
+`!`, backslashes, unicode, prompt-like output, 400-character lines, unclosed quotes and programs waiting
+for input. Proxmox, Hyper-V/Windows, Aruba AOS-CX, Dell Unity and NetBox have no emulator there; they are
+covered by unit tests against the vendor libraries' interfaces only.
+
 ## Development
 
 ```bash

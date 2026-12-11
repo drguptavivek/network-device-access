@@ -81,6 +81,14 @@ state carries over. `session_reused` in the response says whether the session wa
 * `expect`: a regex for a prompt to stop at instead of the normal command prompt, e.g. `"\\[y/n\\]"` or
   `"Password:"`. Your **next** call's `command` is sent as the answer.
 * `reset: true`: close your session to this device and start a fresh one first.
+* Quoting works as in a normal shell: `'`, `"`, `$`, `:`, `!`, `\`, `|` and unicode are passed through
+  unchanged (`!` is never history expansion, and pagers are off, so `systemctl status` and `git log`
+  don't wait for a keypress).
+* **If a command doesn't return to the prompt within `timeout`** (an unclosed quote, a program waiting for
+  input, a long ping), the gateway presses Ctrl-C (then Ctrl-^ on network devices) and you get
+  `success: false`, `error_type: "timeout"` and the output so far. The session is kept: working
+  directory, variables and enable mode carry on. Only if the prompt doesn't come back is the session
+  closed.
 
 * `command`: a single line. On Windows and Hyper-V it is a PowerShell script.
 * `protocol`: optional; `ssh` or `winrm`. The default is the device's first shell protocol (WinRM for
@@ -202,7 +210,9 @@ capped at about 1 MiB (`truncated: true` means the output was cut).
 | 200 + `success: false` | The device was reached but the operation failed; see `error_type` and `error` |
 
 `error_type` values: `auth_failed`, `timeout`, `connection_error`, `host_key_mismatch` (device SSH key
-changed, so an administrator must re-pin it), `nonzero_exit`, `powershell_error`, `human_in_control` (the
+changed, so an administrator must re-pin it), `nonzero_exit`, `powershell_error`, `cli_error` (a network
+device rejected the command, e.g. `% Invalid input detected`; `output` has the device's message),
+`human_in_control` (the
 user has taken over the session in the browser: wait and retry), `terminal_attached` (your own `cgw term`
 holds the session: detach it first), `error`.
 Report `auth_failed` and `host_key_mismatch` to the user instead of retrying.

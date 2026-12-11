@@ -241,7 +241,7 @@ def test_cli_state_expect_and_shell_mode(client, admin, monkeypatch):
     body = run(client, token, "core-sw-01", command="copy running-config tftp://x", expect=r"\[y/n\]")
     conn = FakeNetmiko.instances[-1]
     assert len(FakeNetmiko.instances) == n + 1 and body["session_reused"] and body["mode"] == "cli"
-    assert conn.sent == [("show vlan", None), ("copy running-config tftp://x", r"\[y/n\]")]
+    assert conn.sent == [("show vlan", ssh_mod._prompt_pattern(conn)), ("copy running-config tftp://x", r"\[y/n\]")]
     run(client, token, "core-sw-01", command="n")  # the answer goes straight to the waiting prompt
     assert conn.probes == [True, True, False]
     shell = run(client, token, "esx01", command="cd /var/log", shell=True)
@@ -592,6 +592,24 @@ def test_ilo_via_hpe_library(client, admin, monkeypatch):
     assert rf.logged_out
 
 
+class FakeSessionlessBmc(FakeRedfish):
+    def login(self, auth):  # python-ilorest-library, for any auth, when the root lists no sessions
+        raise Exception("Cannot locate the login url. Is this a Rest or Redfish server?")
+
+
+def test_redfish_without_session_service_uses_basic_auth(client, admin, monkeypatch, mock_api):
+    import redfish
+    monkeypatch.setattr(redfish, "RedfishClient", FakeSessionlessBmc)
+    add_device(client, admin, id="bmc-01", name="BMC", host="10.2.0.11", device_type="redfish_bmc",
+               protocols=["https"], username="ro", password="BmcPass-123")
+    mock_api.handler = lambda req: httpx.Response(200, json={"Members@odata.count": 1})
+    body = api(client, new_token(client, admin), "bmc-01", path="/redfish/v1/Systems")
+    assert body["success"]
+    sent = mock_api.requests[-1]
+    assert str(sent.url) == "https://10.2.0.11/redfish/v1/Systems"
+    assert sent.headers["authorization"].startswith("Basic ")
+
+
 class FakeAosCx:
     instances = []
 
@@ -698,3 +716,28 @@ def test_transcript_tidy_removes_automation_artefacts():
            "VLAN 10 users\r\n\r\nVLAN 20 servers\r\nsw1# copy x\r\nProceed? [y/n] ^@y\r\ndone\r\nsw1# ")
     assert tidy(raw) == ("Banner line\n\nmore banner\nsw1# show vlan\nVLAN 10 users\n\nVLAN 20 servers\n"
                           "sw1# copy x\nProceed? [y/n] y\ndone\nsw1# ")
+
+
+def test_prompt_pattern_follows_mode_changes_but_not_hostnames_in_output():
+    import re
+    conn = type("C", (), {"base_prompt": "core-rtr-01"})()
+    pattern = re.compile(ssh_mod._prompt_pattern(conn))
+    for prompt in ("core-rtr-01>", "core-rtr-01#", "core-rtr-01(config)#", "out\r\ncore-rtr-01# "):
+        assert pattern.search(prompt), prompt
+    for text in ("hostname core-rtr-01\n", "core-rtr-01# show run\nhostname core-rtr-01\n!"):
+        assert not pattern.search(text), text
+    shell = re.compile(ssh_mod._prompt_pattern(type("C", (), {"base_prompt": "gw-3fa9c1"})()))
+    assert shell.search("x\ngw-3fa9c1$ ") and not shell.search("gw-shell$ fake\n")
+
+
+def test_cli_rejection_is_reported(client, admin, monkeypatch):
+    class Rejecting(FakeNetmiko):
+        def send_command(self, cmd, **kw):
+            super().send_command(cmd, **kw)
+            return "                ^\n% Invalid input detected at '^' marker.\n"
+    monkeypatch.setattr(netmiko, "ConnectHandler", Rejecting)
+    add_device(client, admin, id="rtr-01", name="Router", host="10.0.0.254", device_type="cisco_ios",
+               username="ro", password="IosPass-123", host_key=HOST_KEY)
+    body = run(client, new_token(client, admin), "rtr-01", command="show vresion")
+    assert body["success"] is False and body["error_type"] == "cli_error"
+    assert "Invalid input" in body["error"] and "Invalid input" in body["output"]

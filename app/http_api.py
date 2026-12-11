@@ -315,9 +315,21 @@ class AosCxClient:
         return list(self.session.s.cookies.values())
 
 
+def redfish_client(device: dict, secrets: dict, verify: bool, timeout: float, max_bytes: int, **kw):
+    """HPE's library with a Redfish session where the BMC offers one (iLO, iDRAC, most BMCs). A BMC whose
+    service root lists no SessionService (some small BMCs, emulators) gets plain HTTP Basic auth: the
+    library needs that link even for its own Basic login."""
+    try:
+        return RedfishClient(device, secrets, verify, timeout, max_bytes)
+    except Exception as exc:  # noqa: BLE001
+        if "login url" not in str(exc).lower():
+            raise
+    return HttpxClient(device, secrets, verify, timeout, max_bytes, transport=kw.get("transport"))
+
+
 ADAPTERS: dict[str, Callable] = {
     "generic": HttpxClient, "netbox": NetBoxClient, "unity": UnityClient, "vcenter": VCenterClient,
-    "psm": PsmClient, "redfish": RedfishClient, "proxmox": ProxmoxClient, "aoscx": AosCxClient,
+    "psm": PsmClient, "redfish": redfish_client, "proxmox": ProxmoxClient, "aoscx": AosCxClient,
 }
 
 PROBE_PATHS = {

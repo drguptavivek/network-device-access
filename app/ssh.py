@@ -29,7 +29,20 @@ import paramiko
 
 from .devices import scrub_output
 
-SHELL_PROMPT = "gw-shell$ "
+# Shell sessions get a prompt with a random part, so no command or output can imitate it.
+SHELL_SETUP = ("export PS1='gw-{tag}$ ' PROMPT_COMMAND='' PAGER=cat SYSTEMD_PAGER=cat GIT_PAGER=cat; "
+               "set +H 2>/dev/null")  # +H: `!` in a command is not history expansion
+BREAK_KEYS = ("\x03", "\x1e")  # Ctrl-C; Ctrl-^ (Cisco's break sequence)
+# A network CLI's own rejection of a command (Cisco IOS/NX-OS, Aruba AOS-CX and similar).
+CLI_ERROR = re.compile(r"^\s*% ?(Invalid|Incomplete|Ambiguous|Unknown|Unrecognized|Command incomplete|Bad |Error)",
+                       re.MULTILINE)
+
+
+def _prompt_pattern(conn) -> str:
+    """The device's prompt in any mode (`sw01>`, `sw01#`, `sw01(config)#`, `gw-1a2b3c$`), only at the end
+    of what has been read, so the hostname inside output (`hostname sw01`) cannot end the read early,
+    and a command that changes the prompt (`enable`, `exit`) does not hang."""
+    return re.escape(conn.base_prompt) + r"[^\n]{0,40}?[>#$%\]]\s*$"
 SHELL_DRIVER = {"linux": "linux", "esxi": "linux", "proxmox": "linux", "vcenter": "linux"}  # else "generic"
 
 
@@ -375,7 +388,19 @@ class SSHExecutor:
                 exit_note = f"[exit {result.exit_code}]\n" if result.exit_code is not None else ""
                 session.transcript.write(f"$ {command}\n{result.output}{result.error or ''}{exit_note}".encode())
             else:
-                result = self._send(session, command, timeout, expect)
+                start = session.transcript.total
+                try:
+                    result = self._send(session, command, timeout, expect)
+                except Exception as exc:  # noqa: BLE001
+                    if _classify(exc) != "timeout" or not self._interrupt(session):
+                        raise
+                    # Stuck (a program waiting for input, an unclosed quote, a long ping): interrupted with
+                    # Ctrl-C and back at the prompt, so the session and its state are kept.
+                    seen, _ = session.transcript.read_from(start)
+                    result = ExecResult(False, tidy(seen.decode(errors="replace")).strip(),
+                                        f"No prompt within {timeout}s, so the command was interrupted with Ctrl-C. "
+                                        "The session is kept (working directory, variables). Output so far is "
+                                        "shown, as a terminal would show it.", "timeout")
         except Exception as exc:  # noqa: BLE001 - session is suspect: discard it
             session.transcript.write(f"\n### error: {type(exc).__name__}\n".encode())
             self.pool.release(session)
@@ -523,9 +548,26 @@ class SSHExecutor:
             conn.enable()
         if driver == "linux" and fixed_prompt:
             # A fixed prompt, so `cd` (which changes the default bash prompt) cannot confuse prompt detection.
-            conn.send_command_timing(f"export PS1='{SHELL_PROMPT}' PROMPT_COMMAND=''", strip_prompt=False)
+            conn.send_command_timing(SHELL_SETUP.format(tag=_secrets.token_hex(3)), strip_prompt=False)
             conn.set_base_prompt()
         return conn
+
+    @staticmethod
+    def _interrupt(session: _Session) -> bool:
+        """Press Ctrl-C (then Ctrl-^) and wait for the session's prompt. True if it came back."""
+        conn = session.conn
+        prompt = _prompt_pattern(conn)
+        for key in BREAK_KEYS:
+            try:
+                conn.write_channel(key)
+                conn.read_until_pattern(pattern=prompt, read_timeout=3)
+                time.sleep(0.2)
+                conn.read_channel()  # drain the rest of the prompt line
+                session.at_custom_prompt = False
+                return True
+            except Exception:  # noqa: BLE001
+                continue
+        return False
 
     def _send(self, session: _Session, command: str, timeout: int, expect: str | None) -> ExecResult:
         conn = session.conn
@@ -537,9 +579,13 @@ class SSHExecutor:
             output = conn.send_command(command, expect_string=expect, read_timeout=timeout, strip_prompt=False,
                                        **kwargs)
         else:
-            output = conn.send_command(command, read_timeout=timeout, **kwargs)
+            output = conn.send_command(command, expect_string=_prompt_pattern(conn), read_timeout=timeout, **kwargs)
         session.at_custom_prompt = bool(expect)
         truncated = len(output.encode()) > self.max_bytes
         if truncated:
             output = output.encode()[: self.max_bytes].decode(errors="ignore")
+        if session.mode == "cli" and (rejected := CLI_ERROR.search("\n".join(output.splitlines()[:5]))):
+            line = output[rejected.start():].strip().splitlines()[0]
+            return ExecResult(False, output, f"The device rejected the command: {line}", "cli_error",
+                              truncated=truncated)
         return ExecResult(True, output, truncated=truncated)
