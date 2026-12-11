@@ -15,7 +15,7 @@ The gateway does not discover, model, correlate or report on anything. That is t
  ───────────────────────────  Bearer token   ─────────────────────────────────────  creds  ─────────────
  GET  /api/devices            ───────────▶   token check → device registry
  POST /api/devices/X/execute  ───────────▶   decrypt creds → SSH (Netmiko/Paramiko) ─────▶ switches, Linux, ESXi
-                                                           → WinRM (pywinrm)       ─────▶ Windows, Hyper-V
+                                                           → WinRM (pypsrp)        ─────▶ Windows, Hyper-V
  POST /api/devices/X/request  ───────────▶                → HTTPS client          ─────▶ vCenter, iLO, Proxmox,
                                                                                           Aruba CX, NetBox, PSM…
  POST /api/devices/X/vsphere/query ──────▶                → pyVmomi (read-only)   ─────▶ vCenter, ESXi
@@ -27,14 +27,14 @@ The gateway does not discover, model, correlate or report on anything. That is t
 | Device type            | SSH (`/execute`)          | WinRM (`/execute`) | HTTPS API (`/request`)                  | vSphere SDK |
 |------------------------|---------------------------|--------------------|-----------------------------------------|-------------|
 | HPE Aruba AOS-CX       | Netmiko `aruba_aoscx`     |                    | HPE **pyaoscx** session                 |             |
-| Cisco IOS / IOS-XE     | Netmiko `cisco_ios`       |                    |                                         |             |
+| Cisco IOS / IOS-XE     | Netmiko `cisco_ios` (+ optional Cisco **Genie** parsing) |  |                       |             |
 | Other switch/router/FW | Netmiko (any platform)    |                    | token or Basic auth                     |             |
 | AMD Pensando PSM       |                           |                    | `/v1/login` cookie session              |             |
 | VMware vCenter         | Paramiko (appliance)      |                    | REST `/api/session`                     | **pyVmomi** |
 | VMware ESXi            | Paramiko                  |                    |                                         | **pyVmomi** |
 | Proxmox VE             | Paramiko                  |                    | **proxmoxer** (API token or ticket)     |             |
-| Microsoft Hyper-V      | OpenSSH, if enabled       | **pywinrm**        |                                         |             |
-| Windows Server         | OpenSSH, if enabled       | **pywinrm**        |                                         |             |
+| Microsoft Hyper-V      | OpenSSH, if enabled       | **pypsrp**         |                                         |             |
+| Windows Server         | OpenSSH, if enabled       | **pypsrp**         |                                         |             |
 | Linux                  | Paramiko                  |                    |                                         |             |
 | HPE iLO                | Paramiko                  |                    | HPE **python-ilorest-library** (Redfish)|             |
 | Dell iDRAC / other BMC | Paramiko                  |                    | Redfish (same library)                  |             |
@@ -55,6 +55,9 @@ cd credential-gateway
 uv sync
 uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
+
+Optional: `uv sync --extra cisco` installs Cisco's pyATS/Genie parsers (about 400 MB), so agents can ask
+for Cisco `show` output as structured JSON (`"parse": true`).
 
 Open <http://127.0.0.1:8000>. On first start you create the master passphrase. After that, every start
 shows the unlock screen.
@@ -128,12 +131,25 @@ could read the process memory or tamper with the database.
 ## Development
 
 ```bash
-uv run pytest            # 52 tests; devices and vendor libraries are mocked
+uv sync --extra cisco && uv run pytest   # 55 tests; devices and vendor libraries are mocked
 ```
 
 Code map: `app/server.py` (routes), `app/vault.py` (unlock, tokens), `app/crypto.py`, `app/db.py`,
 `app/devices.py` (device types, validation), `app/ssh.py`, `app/windows.py`, `app/http_api.py`,
-`app/vsphere.py`.
+`app/vsphere.py`, `app/parsing.py` (Cisco Genie).
+
+### Library choices
+
+Vendor libraries are used where they exist and help: Broadcom **pyVmomi**, HPE **python-ilorest-library**,
+HPE Aruba **pyaoscx**, **proxmoxer**, **pypsrp**, **Netmiko**, Cisco **Genie**. Plain HTTPS (httpx) is used where
+an official library adds nothing for raw read queries or doesn't run on current Python:
+
+* vCenter REST, NetBox (pynetbox is object-oriented)
+* Pensando PSM (`pensando-dss`, last released 2023)
+* Dell Unity (`storops` fails on Python 3.12+)
+
+Note: `pyaoscx` (last released April 2024) supports AOS-CX REST schemas up to v10.09, which current firmware
+still accepts.
 
 ### Possible later additions (not built)
 
@@ -141,3 +157,4 @@ Code map: `app/server.py` (routes), `app/vault.py` (unlock, tokens), `app/crypto
 * vCenter event queries (EventManager)
 * IPMI for BMCs without Redfish
 * Kerberos/CredSSP for WinRM
+* Interactive (stateful) SSH sessions

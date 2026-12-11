@@ -13,11 +13,17 @@ dependencies = [
     "proxmoxer>=2.3.0",
     "pyaoscx>=2.6.0",
     "pynacl>=1.6.2",
+    "pypsrp>=0.9.1",
     "python-ilorest-library>=7.5.0.0",
     "python-multipart>=0.0.34",
     "pyvmomi>=9.1.2.0",
-    "pywinrm>=0.5.0",
     "uvicorn[standard]>=0.56.0",
+]
+
+[project.optional-dependencies]
+cisco = [
+    "genie>=26.11",
+    "pyats>=26.11",
 ]
 
 [dependency-groups]

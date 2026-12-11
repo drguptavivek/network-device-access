@@ -42,7 +42,7 @@ If it is not, stop and ask the user for a new token. Do not try to work around i
 ### `/execute`
 
 ```json
-{"command": "show interface brief", "timeout": 30, "protocol": "ssh"}
+{"command": "show interface brief", "timeout": 30, "protocol": "ssh", "parse": false}
 ```
 
 * `command`: a single line. On Windows and Hyper-V it is a PowerShell script.
@@ -50,13 +50,18 @@ If it is not, stop and ask the user for a new token. Do not try to work around i
   Windows and Hyper-V, SSH otherwise).
 * Network devices run through Netmiko, which handles prompts and paging. The gateway never enters
   configuration mode.
+* `parse` (Cisco IOS/IOS-XE/NX-OS/IOS-XR/ASA only): also return Cisco Genie's structured parse of the
+  output as `parsed`. If the command has no parser, or the parsers aren't installed on the gateway,
+  `parsed` is `null` and `parse_error` says why. The raw `output` is always returned.
 
 ```json
 {"device_id": "core-sw-01", "protocol": "ssh", "success": true, "output": "...", "error": null,
  "error_type": null, "exit_code": null, "truncated": false, "duration_ms": 420}
 ```
 
-`exit_code` is set for Linux/ESXi (SSH exec) and WinRM. It is `null` for network CLIs, which have none.
+`exit_code` is set for Linux/ESXi (SSH exec). It is `null` for network CLIs and for WinRM, which have
+none. For WinRM, `success: false` with `error_type: "powershell_error"` means the script wrote error
+records; `error` contains them. Pipe objects to `ConvertTo-Json` to get structured output.
 
 ### `/request`
 
@@ -110,7 +115,7 @@ capped at about 1 MiB (`truncated: true` means the output was cut).
 | 200 + `success: false` | The device was reached but the operation failed; see `error_type` and `error` |
 
 `error_type` values: `auth_failed`, `timeout`, `connection_error`, `host_key_mismatch` (device SSH key
-changed, so an administrator must re-pin it), `nonzero_exit`, `error`.
+changed, so an administrator must re-pin it), `nonzero_exit`, `powershell_error`, `error`.
 Report `auth_failed` and `host_key_mismatch` to the user instead of retrying.
 
 ## Examples
@@ -179,6 +184,8 @@ hosts = vsphere("vc01", "HostSystem", ["name", "summary.hardware.model", "config
   `show cdp neighbors detail`, `show lldp neighbors detail`, `show mac address-table`, `show ip arp`,
   `show ip route`, `show etherchannel summary`
 * `show running-config` works only if the administrator enabled privileged mode for that device.
+* Add `"parse": true` to get JSON, e.g. `show ip interface brief` → `parsed.interface["Vlan10"].ip_address`.
+  Parser list: <https://pubhub.devnetcloud.com/media/genie-feature-browser/docs/#/parsers>
 
 **AMD Pensando PSM**: `https`. Paths vary by PSM release; check the PSM API reference.
 
@@ -202,13 +209,16 @@ hosts = vsphere("vc01", "HostSystem", ["name", "summary.hardware.model", "config
   * Any entity: `triggeredAlarmState` (active alarms)
 
 **VMware ESXi**: `vsphere` (same queries as vCenter, scoped to that host). `ssh` only if SSH is enabled
-on the host: `esxcli network nic list`, `esxcli network vswitch standard list`,
-`esxcli storage core adapter list`.
+on the host. ESXCLI can return JSON with `--formatter=json`:
+`esxcli --formatter=json network nic list`, `esxcli --formatter=json network vswitch standard list`,
+`esxcli --formatter=json storage core adapter list`, `esxcli --formatter=json system version get`.
 
 **Proxmox VE**: `https` (paths with or without the `/api2/json` prefix) and `ssh`.
 
 * `/cluster/status`, `/cluster/resources`, `/nodes`, `/nodes/{node}/qemu`, `/nodes/{node}/lxc`,
   `/nodes/{node}/storage`, `/nodes/{node}/network`, `/cluster/backup`, `/nodes/{node}/tasks`
+* Over `ssh`, prefer the API. `pvesh` (the official CLI, `pvesh get /cluster/resources --output-format json`)
+  only works as root, so a read-only account cannot use it.
 
 **HPE iLO, Dell iDRAC, other Redfish BMCs**: `https` (Redfish).
 
@@ -220,6 +230,9 @@ on the host: `esxcli network nic list`, `esxcli network vswitch standard list`,
 * `/redfish/v1/Managers/1/LogServices/IEL/Entries` (iLO)
 * `/redfish/v1/UpdateService/FirmwareInventory`
 * iDRAC uses `System.Embedded.1` and `iDRAC.Embedded.1` instead of `1`. Start from `/redfish/v1/Systems`.
+* If the device also has `ssh`, the vendor CLI is available through `/execute`. On iDRAC (Dell RACADM):
+  `racadm getsysinfo`, `racadm hwinventory`, `racadm getsel`, `racadm swinventory`. On iLO (HPE SMASH CLP):
+  `show /system1`, `show /map1/firmware1`. Prefer Redfish; it returns JSON.
 
 **Microsoft Hyper-V / Windows Server**: `winrm` (PowerShell). Pipe to `ConvertTo-Json` for structured
 output.
@@ -230,7 +243,7 @@ output.
 * `Get-CimInstance Win32_OperatingSystem | Select Caption,Version,LastBootUpTime | ConvertTo-Json`
 * `Get-Service | Where Status -eq Running | Select Name,DisplayName | ConvertTo-Json`
 
-**Dell EMC Unity**: `https`.
+**Dell EMC Unity**: `https` (Unity's REST API; Dell's `storops` library does not run on current Python).
 
 * `/api/types/system/instances?fields=name,model,serialNumber`
 * `/api/types/pool/instances?fields=name,sizeTotal,sizeUsed,sizeFree`

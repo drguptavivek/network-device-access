@@ -170,32 +170,81 @@ def test_cisco_ios_first_connection_pins_and_enable_is_opt_in(client, admin, app
     assert app.state.db.get_device("rtr-01")["host_key"].startswith("ecdsa-sha2-nistp256 ")
 
 
-# --- WinRM ------------------------------------------------------------------------------------
+# --- Cisco structured parsing (Genie) ----------------------------------------------------------
 
-class FakeWinRM:
+IOS_IP_BRIEF = """Interface              IP-Address      OK? Method Status                Protocol
+GigabitEthernet0/0     10.0.0.254      YES NVRAM  up                    up
+Vlan10                 10.10.0.1       YES manual up                    up
+"""
+
+
+def test_cisco_parse(client, admin, monkeypatch):
+    pytest.importorskip("genie")
+    monkeypatch.setattr(netmiko, "ConnectHandler", FakeNetmiko)
+    monkeypatch.setattr(FakeNetmiko, "send_command", lambda self, cmd, read_timeout: IOS_IP_BRIEF)
+    add_device(client, admin, id="rtr-01", name="Router", host="10.0.0.254", device_type="cisco_ios",
+               username="ro", password="IosPass-123", host_key=HOST_KEY)
+    token = new_token(client, admin)
+    body = run(client, token, "rtr-01", command="show ip interface brief", parse=True)
+    assert body["success"] and body["output"] == IOS_IP_BRIEF and body["parse_error"] is None
+    assert body["parsed"]["interface"]["Vlan10"]["ip_address"] == "10.10.0.1"
+    unknown = run(client, token, "rtr-01", command="show something invented", parse=True)
+    assert unknown["success"] and unknown["parsed"] is None and "No Genie parser" in unknown["parse_error"]
+    assert "parsed" not in run(client, token, "rtr-01", command="show ip interface brief")
+
+
+def test_parse_not_offered_for_other_platforms(client, admin, monkeypatch):
+    monkeypatch.setattr(netmiko, "ConnectHandler", FakeNetmiko)
+    add_device(client, admin, id="cx-01", name="CX", host="10.0.0.1", device_type="aruba_cx",
+               username="ro", password="CxPass-123", host_key=HOST_KEY)
+    token = new_token(client, admin)
+    body = run(client, token, "cx-01", command="show vlan", parse=True)
+    assert body["success"] and body["parsed"] is None and "only for Cisco" in body["parse_error"]
+
+
+# --- WinRM (pypsrp) ---------------------------------------------------------------------------
+
+class FakePsrp:
     calls = []
+    result = ('[{"Name":"vm1","State":2}]', None, False)
 
-    def __init__(self, target, auth, **kw):
-        FakeWinRM.calls.append({"target": target, "auth": auth, **kw})
+    def __init__(self, server, **kw):
+        FakePsrp.calls.append({"server": server, **kw})
 
-    def run_ps(self, script):
-        FakeWinRM.calls[-1]["script"] = script
-        return type("R", (), {"status_code": 0, "std_out": b'[{"Name":"vm1","State":2}]', "std_err": b""})()
+    def execute_ps(self, script):
+        FakePsrp.calls[-1]["script"] = script
+        output, errors, had_errors = FakePsrp.result
+        streams = type("Streams", (), {"error": errors or []})()
+        return output, streams, had_errors
 
 
 def test_winrm_powershell(client, admin, monkeypatch):
     import app.windows as win
-    monkeypatch.setattr(win.winrm, "Session", FakeWinRM)
+    monkeypatch.setattr(win, "Client", FakePsrp)
     add_device(client, admin, id="hv-01", name="Hyper-V", host="10.3.0.5", device_type="hyperv",
                protocols=["winrm", "ssh"], username="CORP\\svc-ro", password="HvPass-12345")
     token = new_token(client, admin)
     body = run(client, token, "hv-01", command="Get-VM | ConvertTo-Json", protocol="winrm")
-    call = FakeWinRM.calls[-1]
+    call = FakePsrp.calls[-1]
     assert body["success"] and body["protocol"] == "winrm" and json.loads(body["output"])[0]["Name"] == "vm1"
-    assert call["target"] == "http://10.3.0.5:5985/wsman" and call["transport"] == "ntlm"
-    assert call["auth"] == ("CORP\\svc-ro", "HvPass-12345") and call["script"] == "Get-VM | ConvertTo-Json"
+    assert call["server"] == "10.3.0.5" and call["port"] == 5985 and call["ssl"] is False
+    assert call["auth"] == "ntlm" and call["cert_validation"] is False
+    assert (call["username"], call["password"]) == ("CORP\\svc-ro", "HvPass-12345")
+    assert call["script"] == "Get-VM | ConvertTo-Json"
     # winrm is the default when it is the first enabled shell protocol for the type
     assert run(client, token, "hv-01", command="hostname")["protocol"] == "winrm"
+
+
+def test_winrm_powershell_error(client, admin, monkeypatch):
+    import app.windows as win
+    monkeypatch.setattr(win, "Client", FakePsrp)
+    monkeypatch.setattr(FakePsrp, "result", ("", ["Get-VM : Hyper-V was unable to find a virtual machine"], True))
+    add_device(client, admin, id="win-02", name="Win", host="10.3.0.6", device_type="windows",
+               protocols=["winrm"], winrm_port="5986", username="u", password="p-12345678")
+    token = new_token(client, admin)
+    body = run(client, token, "win-02", command="Get-VM -Name nope")
+    assert body["success"] is False and body["error_type"] == "powershell_error"
+    assert "unable to find" in body["error"] and FakePsrp.calls[-1]["ssl"] is True
 
 
 def test_execute_protocol_must_be_enabled(client, admin):

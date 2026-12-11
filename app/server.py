@@ -18,7 +18,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import crypto, windows
+from . import crypto, parsing, windows
 from .config import Settings
 from .db import Database
 from .devices import (COMMON_PLATFORMS, DEVICE_TYPES, PROTOCOL_LABELS, SECRET_FIELDS, ValidationError,
@@ -39,6 +39,7 @@ class ExecuteRequest(BaseModel):
     command: str = Field(min_length=1, max_length=4096)
     timeout: int = Field(default=30, ge=1)
     protocol: Literal["ssh", "winrm"] | None = None  # default: first enabled (winrm on Windows types)
+    parse: bool = False  # Cisco only: also return Genie-parsed structured output
 
     @field_validator("command")
     @classmethod
@@ -174,14 +175,25 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
         if protocol == "ssh":
             result = ssh.execute(device, secrets, body.command, timeout)
         else:
-            result = windows.execute(device, secrets, body.command, timeout, settings.max_output_bytes)
+            result = windows.execute(device, secrets, body.command, timeout, settings.max_output_bytes,
+                                     settings.verify_tls)
+        parsed = parse_error = None
+        if body.parse:
+            if protocol != "ssh" or not result.success:
+                parse_error = "Nothing to parse" if not result.success else "Parsing applies to SSH CLI output"
+            else:
+                try:
+                    parsed = parsing.parse(device.get("platform"), body.command, result.output)
+                except parsing.ParseUnavailable as exc:
+                    parse_error = str(exc)
         ms = int((time.monotonic() - start) * 1000)
         db.audit(actor=token.actor, action=f"{protocol}.execute", device_id=device_id,
                  detail=redact(body.command, secrets), success=result.success, duration_ms=ms,
                  error=result.error_type)
         return {"device_id": device_id, "protocol": protocol, "success": result.success, "output": result.output,
                 "error": result.error, "error_type": result.error_type, "exit_code": result.exit_code,
-                "truncated": result.truncated, "duration_ms": ms}
+                "truncated": result.truncated, "duration_ms": ms,
+                **({"parsed": parsed, "parse_error": parse_error} if body.parse else {})}
 
     @app.post("/api/devices/{device_id}/request")
     def api_request(device_id: str, body: ApiRequest, token: AgentToken = Depends(agent)):
@@ -392,7 +404,8 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
         for proto in protocols_of(device):
             try:
                 if proto in ("ssh", "winrm"):
-                    r = ssh.test(device, secrets) if proto == "ssh" else windows.test(device, secrets)
+                    r = (ssh.test(device, secrets) if proto == "ssh"
+                         else windows.test(device, secrets, verify=settings.verify_tls))
                     ok, msg = r.success, r.output or r.error
                 elif proto == "https":
                     ok, msg = http.test(device, secrets)
