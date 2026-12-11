@@ -24,9 +24,9 @@ from .config import Settings
 from .db import Database
 from .devices import (COMMON_PLATFORMS, DEVICE_TYPES, PROTOCOL_LABELS, SECRET_FIELDS, ValidationError,
                       host_key_fingerprint, load_secrets, merge_secrets, protocols_of, public_view, redact,
-                      validate_device)
+                      scrub_output as redact_output, validate_device)
 from .http_api import HttpGateway, RequestRejected, classify_http_error
-from .ssh import SessionPool, SSHExecutor
+from .ssh import SessionPool, SSHExecutor, tidy
 from .vault import AgentToken, BadPassphrase, NotInitialized, RateLimited, Vault
 from .vsphere import QueryRejected, VSphereGateway
 
@@ -86,7 +86,18 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
     settings = settings or Settings.from_env()
     db = Database(settings.db_path)
     vault = Vault(settings, db)
-    pool = SessionPool(idle_seconds=settings.ssh_session_idle_seconds)
+    def save_transcript(key: tuple, session) -> None:
+        """Called whenever an SSH session closes (idle, reset, revoke, lock, error)."""
+        owner, device_id, mode = key
+        device = db.get_device(device_id)
+        text = session.transcript.raw_text()  # stored raw; tidied only for display
+        if device and vault.unlocked:
+            text = redact_output(text, load_secrets(vault.key(), device))
+        tid = db.save_transcript(owner, device_id, mode, session.opened_at, text)
+        db.audit(actor=f"token:{owner}", action="ssh.session.closed", device_id=device_id, success=True,
+                 detail=str(tid))
+
+    pool = SessionPool(idle_seconds=settings.ssh_session_idle_seconds, on_close=save_transcript)
 
     def pin_host_key(device_id: str, key_line: str) -> None:
         db.set_host_key(device_id, key_line)
@@ -212,6 +223,24 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
                 "error": result.error, "error_type": result.error_type, "exit_code": result.exit_code,
                 "truncated": result.truncated, "duration_ms": ms,
                 **({"parsed": parsed, "parse_error": parse_error} if body.parse else {})}
+
+    @app.get("/api/devices/{device_id}/session")
+    def ssh_session(device_id: str, token: AgentToken = Depends(agent)):
+        """The agent's SSH session(s) to this device as the terminal shows them: live ones first,
+        then the most recent closed ones."""
+        device = device_for(token, device_id, "ssh")
+        secrets = secrets_for(device)
+        sessions = [
+            {"mode": key[2], "open": True, "opened_at": s.opened_at, "closed_at": None,
+             "transcript": redact_output(s.transcript.text(), secrets)}
+            for key, s in pool.sessions_for(token.id, device_id)
+        ]
+        sessions += [
+            {"mode": t["mode"], "open": False, "opened_at": t["opened_at"], "closed_at": t["closed_at"],
+             "transcript": tidy(t["transcript"])}
+            for t in db.list_transcripts(token.id, device_id)
+        ]
+        return {"device_id": device_id, "sessions": sessions}
 
     @app.post("/api/devices/{device_id}/request")
     def api_request(device_id: str, body: ApiRequest, token: AgentToken = Depends(agent)):
@@ -461,6 +490,15 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
         pool.drop_where(lambda key: key[0] == token_id)  # close that agent's SSH sessions now
         db.audit(actor="admin", action="token.revoke", detail=token_id, success=ok)
         return RedirectResponse("/admin/tokens", status_code=303)
+
+    @app.get("/admin/transcripts/{transcript_id}", response_class=HTMLResponse)
+    def transcript_page(request: Request, transcript_id: int, _s=Depends(admin)):
+        t = db.get_transcript(transcript_id)
+        if not t:
+            raise HTTPException(404, "Transcript not found")
+        raw = request.query_params.get("raw") == "1"
+        return page(request, "transcript.html", t={**t, "transcript": t["transcript"] if raw else tidy(t["transcript"])},
+                    raw=raw)
 
     # --- audit --------------------------------------------------------------------------------
     @app.get("/admin/audit", response_class=HTMLResponse)

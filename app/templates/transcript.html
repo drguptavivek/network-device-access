@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block title %}Session transcript #{{ t.id }} · Credential Gateway{% endblock %}
+{% block content %}
+<h1>Session transcript #{{ t.id }}</h1>
+<p>Device <code>{{ t.device_id }}</code> · agent <code>token:{{ t.owner }}</code> · mode {{ t.mode }} ·
+   {{ t.opened_at }} → {{ t.closed_at }} (UTC)</p>
+<p>{% if raw %}Showing the raw recording. <a href="?">Show as the terminal displayed it</a>
+   {% else %}<a href="?raw=1">Show the raw recording</a>{% endif %}</p>
+<pre class="terminal">{{ t.transcript }}</pre>
+<p><a href="/admin/audit">Back to audit log</a></p>
+{% endblock %}

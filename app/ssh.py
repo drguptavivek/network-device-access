@@ -14,11 +14,13 @@ from __future__ import annotations
 import base64
 import io
 import os
+import re
 import socket
 import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Callable
 
@@ -44,11 +46,72 @@ class ExecResult:
 
 # --- session pool ---------------------------------------------------------------------------
 
+class Transcript(io.BufferedIOBase):
+    """Size-capped in-memory record of a session as the terminal shows it (Netmiko's session_log
+    writes channel reads here, including echoed commands and prompts). Keeps the most recent bytes."""
+
+    def __init__(self, limit: int = 1_048_576):
+        super().__init__()
+        self.limit = limit
+        self._buf = bytearray()
+        self.trimmed = False
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data) -> int:
+        self._buf += data if isinstance(data, (bytes, bytearray)) else str(data).encode()
+        if len(self._buf) > self.limit:
+            del self._buf[: len(self._buf) - self.limit]
+            self.trimmed = True
+        return len(data)
+
+    def raw_text(self) -> str:
+        """Exactly what was recorded (kept as evidence)."""
+        body = bytes(self._buf).decode(errors="replace")
+        return ("[... earlier output trimmed ...]\n" + body) if self.trimmed else body
+
+    def text(self) -> str:
+        """Display form: as a person at the terminal would have seen it."""
+        return tidy(self.raw_text())
+
+
+_PROMPT_ONLY = re.compile(r"^\S.{0,62}[$#>%]\s?$")
+
+
+def tidy(text: str) -> str:
+    """Remove artefacts of automation that a person at the terminal would not see: Netmiko's
+    keep-alive NUL (shown as ^@), the blank line it leaves after each prompt, and the bare
+    prompts produced when it presses Enter to detect the prompt."""
+    lines = text.replace("\r\n", "\n").replace("\r", "").replace("\x00", "").replace("^@", "").split("\n")
+    prompts = {ln.rstrip() for ln in lines if _PROMPT_ONLY.match(ln)}
+    starts_with_prompt = lambda ln: any(ln.startswith(p) for p in prompts)  # noqa: E731
+    out: list[str] = []
+    skipping_blanks = False
+    for i, line in enumerate(lines):
+        if line == "" and (skipping_blanks or (out and starts_with_prompt(out[-1]))):
+            continue  # blank line Netmiko leaves after a prompt or echoed command
+        skipping_blanks = False
+        if line.rstrip() in prompts:
+            nxt = next((ln for ln in lines[i + 1:] if ln != ""), "")
+            if nxt.startswith(line.rstrip()):
+                skipping_blanks = True
+                continue  # bare prompt from an Enter-probe, immediately followed by the real one
+        out.append(line)
+    return "\n".join(out)
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
 @dataclass
 class _Session:
     conn: object
     mode: str
     device_version: str | None
+    transcript: Transcript = field(default_factory=Transcript)
+    opened_at: str = field(default_factory=_now)
     last_used: float = field(default_factory=time.monotonic)
     lock: threading.Lock = field(default_factory=threading.Lock)
     at_custom_prompt: bool = False  # last command stopped at an `expect` prompt awaiting an answer
@@ -63,7 +126,9 @@ class _Session:
 class SessionPool:
     """Open SSH connections keyed by (owner, device_id, mode). Owner is the agent token id."""
 
-    def __init__(self, idle_seconds: int = 300, max_sessions: int = 20):
+    def __init__(self, idle_seconds: int = 300, max_sessions: int = 20,
+                 on_close: Callable[[tuple, "_Session"], None] | None = None):
+        self.on_close = on_close  # e.g. persist the transcript
         self.idle_seconds = idle_seconds
         self.max_sessions = max_sessions
         self._sessions: dict[tuple, _Session] = {}
@@ -71,16 +136,20 @@ class SessionPool:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
-    def acquire(self, key: tuple, device: dict, connect: Callable[[], object], alive: Callable[[object], bool],
-                mode: str) -> tuple[_Session, bool]:
+    def acquire(self, key: tuple, device: dict, connect: Callable[[Transcript], object],
+                alive: Callable[[object], bool], mode: str) -> tuple[_Session, bool]:
         """Return (session, reused) with the session's lock held; caller must call release()."""
         with self._lock:
             session = self._sessions.get(key)
+            stale = None
             if session and session.device_version != device.get("updated_at"):
-                self._sessions.pop(key).close()  # device edited: credentials or host may have changed
+                stale = self._sessions.pop(key)  # device edited: credentials or host may have changed
                 session = None
-            if session is None and len(self._sessions) >= self.max_sessions:
-                self._evict_one()
+            evicted = self._evict_one() if session is None and len(self._sessions) >= self.max_sessions else None
+        if stale is not None:
+            self._close(key, stale)
+        if evicted is not None:
+            self._close(*evicted)
         if session is not None:
             session.lock.acquire()
             if alive(session.conn):
@@ -88,13 +157,16 @@ class SessionPool:
                 return session, True
             session.lock.release()
             self.drop(key)
-        session = _Session(connect(), mode, device.get("updated_at"))
+        transcript = Transcript()
+        transcript.write(f"### {_now()} session opened: {device['id']} ({device['host']}:{device['port']}), "
+                         f"mode {mode}\n".encode())
+        session = _Session(connect(transcript), mode, device.get("updated_at"), transcript)
         session.lock.acquire()
         with self._lock:
             old = self._sessions.pop(key, None)
             self._sessions[key] = session
         if old:
-            old.close()
+            self._close(key, old)
         return session, False
 
     @staticmethod
@@ -102,23 +174,34 @@ class SessionPool:
         session.last_used = time.monotonic()
         session.lock.release()
 
-    def _evict_one(self) -> None:
+    def _evict_one(self):
         idle = [(s.last_used, k) for k, s in self._sessions.items() if not s.lock.locked()]
         if idle:
-            self._sessions.pop(min(idle)[1]).close()
+            k = min(idle)[1]
+            return k, self._sessions.pop(k)
+        return None
+
+    def _close(self, key: tuple, session: _Session) -> None:
+        session.close()
+        if self.on_close:
+            try:
+                session.transcript.write(f"\n### {_now()} session closed\n".encode())
+                self.on_close(key, session)
+            except Exception:  # noqa: BLE001 - closing must not fail
+                pass
 
     def drop(self, key: tuple) -> None:
         with self._lock:
             session = self._sessions.pop(key, None)
         if session:
-            session.close()
+            self._close(key, session)
 
     def drop_where(self, predicate: Callable[[tuple], bool]) -> None:
         with self._lock:
             keys = [k for k in self._sessions if predicate(k)]
-            sessions = [self._sessions.pop(k) for k in keys]
-        for s in sessions:
-            s.close()
+            sessions = [(k, self._sessions.pop(k)) for k in keys]
+        for k, s in sessions:
+            self._close(k, s)
 
     def close_all(self) -> None:
         self.drop_where(lambda _k: True)
@@ -133,6 +216,10 @@ class SessionPool:
     def keys(self) -> list[tuple]:
         with self._lock:
             return list(self._sessions)
+
+    def sessions_for(self, owner: str, device_id: str) -> list[tuple[tuple, _Session]]:
+        with self._lock:
+            return [(k, s) for k, s in self._sessions.items() if k[0] == owner and k[1] == device_id]
 
     def start(self, valid_owners: Callable[[], set[str]], interval: float = 15) -> None:
         def loop():
@@ -221,10 +308,10 @@ class SSHExecutor:
         if reset:
             self.pool.drop(key)
         if mode == "exec":
-            connect = lambda: self._paramiko_connect(device, secrets, min(timeout, 30))  # noqa: E731
+            connect = lambda t: self._paramiko_connect(device, secrets, min(timeout, 30))  # noqa: E731
             alive = _paramiko_alive
         else:
-            connect = lambda: self._netmiko_connect(device, secrets, min(timeout, 30), driver)  # noqa: E731
+            connect = lambda t: self._netmiko_connect(device, secrets, min(timeout, 30), driver, t)  # noqa: E731
             alive = _netmiko_alive
         try:
             session, reused = self.pool.acquire(key, device, connect, alive, mode)
@@ -234,9 +321,13 @@ class SSHExecutor:
         try:
             if mode == "exec":
                 result = self._exec(session.conn, command, timeout)
+                # Exec channels have no terminal; record what a terminal would have shown.
+                exit_note = f"[exit {result.exit_code}]\n" if result.exit_code is not None else ""
+                session.transcript.write(f"$ {command}\n{result.output}{result.error or ''}{exit_note}".encode())
             else:
                 result = self._send(session, command, timeout, expect)
         except Exception as exc:  # noqa: BLE001 - session is suspect: discard it
+            session.transcript.write(f"\n### error: {type(exc).__name__}\n".encode())
             self.pool.release(session)
             self.pool.drop(key)
             return ExecResult(False, "", scrub_output(f"{type(exc).__name__}: {exc}", secrets), _classify(exc),
@@ -314,7 +405,8 @@ class SSHExecutor:
                           exit_code=exit_code, truncated=truncated)
 
     # --- netmiko: persistent CLI / shell sessions ------------------------------------------------
-    def _netmiko_connect(self, device: dict, secrets: dict, timeout: int, driver: str):
+    def _netmiko_connect(self, device: dict, secrets: dict, timeout: int, driver: str,
+                         transcript: Transcript | None = None):
         from netmiko import ConnectHandler  # imported lazily: slow import
 
         kwargs = dict(
@@ -324,6 +416,8 @@ class SSHExecutor:
             use_keys=bool(secrets.get("private_key")), allow_agent=False, system_host_keys=False,
             conn_timeout=timeout, auth_timeout=timeout, banner_timeout=timeout,
         )
+        if transcript is not None:
+            kwargs["session_log"] = transcript  # what the device sends: banner, prompts, echo, output
         if not device.get("host_key"):
             conn = ConnectHandler(**kwargs, ssh_strict=False)
             key = conn.remote_conn_pre.get_transport().get_remote_server_key()

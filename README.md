@@ -119,6 +119,7 @@ Use **read-only accounts** on the devices. That is the main safeguard. The gatew
 | Credential leakage | No API returns secrets. Stored secret values and session tokens are masked as `********` in any output. Audit entries redact `password …`-style text. |
 | Unlock brute force | Exponential back-off after 5 failed attempts |
 | Admin UI | Session cookie (HttpOnly, SameSite=Strict) plus CSRF token, strict CSP, Host-header allow-list, cross-origin POSTs refused |
+| Session transcripts | Every SSH session is recorded as the terminal showed it (credentials masked), visible to its agent via `/session` and saved on close; the audit log links each one |
 | Destination control | Agents name a registered device, never a host. HTTPS paths cannot leave the registered base URL; redirects are not followed. |
 | SSH host keys | Pinned on first use; a changed key is refused with `host_key_mismatch` |
 | TLS to devices | Not verified by default (self-signed management certs). Set `GATEWAY_VERIFY_TLS=true` to require valid certificates. |
@@ -131,7 +132,7 @@ could read the process memory or tamper with the database.
 ## Development
 
 ```bash
-uv sync --extra cisco && uv run pytest   # 59 tests; devices and vendor libraries are mocked
+uv sync --extra cisco && uv run pytest   # 62 tests; devices and vendor libraries are mocked
 ```
 
 Code map: `app/server.py` (routes), `app/vault.py` (unlock, tokens), `app/crypto.py`, `app/db.py`,

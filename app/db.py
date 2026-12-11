@@ -45,6 +45,16 @@ CREATE TABLE IF NOT EXISTS audit_log (
     error TEXT
 );
 CREATE INDEX IF NOT EXISTS audit_ts ON audit_log(ts);
+CREATE TABLE IF NOT EXISTS session_transcripts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    opened_at TEXT NOT NULL,
+    closed_at TEXT NOT NULL,
+    transcript TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS transcripts_owner ON session_transcripts(owner, device_id);
 """
 
 DEVICE_FIELDS = (
@@ -131,6 +141,25 @@ class Database:
                 " VALUES (?,?,?,?,?,?,?,?)",
                 (now_iso(), actor, action, device_id, detail, int(success), duration_ms, error),
             )
+
+    # --- session transcripts ------------------------------------------------------------------
+    def save_transcript(self, owner: str, device_id: str, mode: str, opened_at: str, text: str) -> int:
+        with self._cursor() as c:
+            cur = c.execute(
+                "INSERT INTO session_transcripts(owner, device_id, mode, opened_at, closed_at, transcript)"
+                " VALUES (?,?,?,?,?,?)", (owner, device_id, mode, opened_at, now_iso(), text))
+            return cur.lastrowid
+
+    def list_transcripts(self, owner: str, device_id: str, limit: int = 5) -> list[dict]:
+        with self._cursor() as c:
+            rows = c.execute("SELECT * FROM session_transcripts WHERE owner=? AND device_id=?"
+                             " ORDER BY id DESC LIMIT ?", (owner, device_id, limit)).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_transcript(self, transcript_id: int) -> dict | None:
+        with self._cursor() as c:
+            row = c.execute("SELECT * FROM session_transcripts WHERE id=?", (transcript_id,)).fetchone()
+        return dict(row) if row else None
 
     def list_audit(self, limit: int = 200, offset: int = 0) -> list[dict]:
         with self._cursor() as c:

@@ -148,6 +148,8 @@ class FakeNetmiko:
     def send_command(self, cmd, read_timeout, expect_string=None, strip_prompt=True, auto_find_prompt=True):
         self.sent = getattr(self, "sent", []) + [(cmd, expect_string)]
         self.probes = getattr(self, "probes", []) + [auto_find_prompt]
+        if self.kwargs.get("session_log") is not None:  # what a real terminal would show
+            self.kwargs["session_log"].write(f"core-sw-01# {cmd}\r\noutput of {cmd}\r\n".encode())
         return f"output of {cmd}"
 
 
@@ -261,6 +263,46 @@ def test_sessions_closed_on_idle_revoke_and_lock(client, admin, app, monkeypatch
     conn = FakeNetmiko.instances[-1]
     client.post("/lock", data={"csrf": admin})
     assert conn.disconnected and pool.keys() == []
+
+
+# --- Session transcripts ---------------------------------------------------------------------
+
+def test_transcript_exec_mode_live_then_saved(client, linux, admin, app, monkeypatch):
+    outputs = iter([b"up 3 days\n", b"secret is LinuxPass-999\n"])
+    monkeypatch.setattr(SSHExecutor, "_paramiko_connect", lambda *a: FakeClient(None))
+    # each command opens a new channel on the same client: give the fake a fresh channel per call
+    monkeypatch.setattr(FakeClient, "open_session", lambda self, timeout=None: FakeChannel(next(outputs)))
+    run(client, linux, "web-01", command="uptime")
+    run(client, linux, "web-01", command="cat /etc/motd")
+    live = client.get("/api/devices/web-01/session", headers=bearer(linux)).json()["sessions"]
+    assert len(live) == 1 and live[0]["open"] and live[0]["mode"] == "exec"
+    text = live[0]["transcript"]
+    assert "$ uptime\nup 3 days\n[exit 0]" in text and "$ cat /etc/motd" in text
+    assert "LinuxPass-999" not in text and "secret is ********" in text
+    assert "session opened: web-01 (10.1.1.5:22), mode exec" in text
+
+    app.state.ssh.pool.close_all()  # as on idle timeout, reset, revoke or lock
+    saved = client.get("/api/devices/web-01/session", headers=bearer(linux)).json()["sessions"]
+    assert len(saved) == 1 and saved[0]["open"] is False and saved[0]["closed_at"]
+    assert "$ uptime" in saved[0]["transcript"] and "session closed" in saved[0]["transcript"]
+    assert "LinuxPass-999" not in saved[0]["transcript"]
+    audit = client.get("/admin/audit").text
+    assert "ssh.session.closed" in audit and "/admin/transcripts/1" in audit
+    page = client.get("/admin/transcripts/1").text
+    assert "$ uptime" in page and "web-01" in page
+
+
+def test_transcript_cli_shows_terminal_and_is_private(client, admin, monkeypatch):
+    monkeypatch.setattr(netmiko, "ConnectHandler", FakeNetmiko)
+    add_device(client, admin, id="core-sw-01", name="Core", host="10.0.0.1", device_type="aruba_cx",
+               username="ro", password="SwitchPass-123", host_key=HOST_KEY)
+    token = new_token(client, admin)
+    run(client, token, "core-sw-01", command="show vlan")
+    run(client, token, "core-sw-01", command="show lldp neighbor-info")
+    text = client.get("/api/devices/core-sw-01/session", headers=bearer(token)).json()["sessions"][0]["transcript"]
+    assert "core-sw-01# show vlan\noutput of show vlan" in text and "core-sw-01# show lldp neighbor-info" in text
+    other = new_token(client, admin, name="other")
+    assert client.get("/api/devices/core-sw-01/session", headers=bearer(other)).json()["sessions"] == []
 
 
 # --- Cisco structured parsing (Genie) ----------------------------------------------------------
@@ -589,3 +631,11 @@ def test_esxi_defaults_to_vsphere(client, admin):
     token = new_token(client, admin)
     d = client.get("/api/devices/esx01", headers=bearer(token)).json()
     assert d["protocols"] == ["vsphere"] and d["base_url"] == "https://10.4.0.11"
+
+
+def test_transcript_tidy_removes_automation_artefacts():
+    from app.ssh import tidy
+    raw = ("Banner line\r\n\r\nmore banner\r\nsw1# \r\n\r\nsw1# \r\n\r\nsw1# show vlan\r\n\r\n"
+           "VLAN 10 users\r\n\r\nVLAN 20 servers\r\nsw1# copy x\r\nProceed? [y/n] ^@y\r\ndone\r\nsw1# ")
+    assert tidy(raw) == ("Banner line\n\nmore banner\nsw1# show vlan\nVLAN 10 users\n\nVLAN 20 servers\n"
+                          "sw1# copy x\nProceed? [y/n] y\ndone\nsw1# ")

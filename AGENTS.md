@@ -33,6 +33,7 @@ If it is not, stop and ask the user for a new token. Do not try to work around i
 | GET  | `/api/devices` | Devices your token may use: `id`, `name`, `host`, `device_type`, `protocols` |
 | GET  | `/api/devices/{id}` | Details: `platform`, `base_url`, `username`, `ssh_port`, `winrm_port`, `notes` |
 | POST | `/api/devices/{id}/execute` | One shell command over SSH, or a PowerShell script over WinRM |
+| GET  | `/api/devices/{id}/session` | Your SSH session(s) to the device as a terminal shows them |
 | POST | `/api/devices/{id}/request` | One read-only HTTPS API call (`GET`/`HEAD`) |
 | POST | `/api/devices/{id}/vsphere/query` | Read properties of vSphere objects (vCenter / ESXi) |
 
@@ -75,6 +76,22 @@ state carries over. `session_reused` in the response says whether the session wa
 `exit_code` is set for Linux/ESXi (SSH exec). It is `null` for network CLIs and for WinRM, which have
 none. For WinRM, `success: false` with `error_type: "powershell_error"` means the script wrote error
 records; `error` contains them. Pipe objects to `ConvertTo-Json` to get structured output.
+
+### `/session`: the terminal view
+
+`GET /api/devices/{id}/session` returns your sessions to the device: open ones first, then your 5 most
+recent closed ones. Each `transcript` shows the session the way a person at the terminal would see it:
+login banner, prompts, echoed commands, output and answered questions.
+
+```json
+{"device_id": "core-sw-01", "sessions": [
+  {"mode": "cli", "open": true, "opened_at": "2026-12-11T09:14:02+00:00", "closed_at": null,
+   "transcript": "### ... session opened: core-sw-01 (10.0.0.1:22), mode cli\ncore-sw-01# show vlan\n..."}]}
+```
+
+Use it to see where an interactive session stands, such as which prompt it's waiting at, or to review
+what you've run. Exec-mode sessions are shown as `$ command`, output, `[exit N]`. Stored credentials
+are masked. Other agents' sessions are never visible.
 
 ### `/request`
 

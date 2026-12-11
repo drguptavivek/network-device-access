@@ -8,7 +8,8 @@
   {% for e in entries %}
   <tr class="{{ 'ok' if e.success else 'fail' }}">
     <td>{{ e.ts }}</td><td>{{ e.actor }}</td><td>{{ e.action }}</td><td>{{ e.device_id or '' }}</td>
-    <td><code>{{ e.detail or '' }}</code></td>
+    <td>{% if e.action == 'ssh.session.closed' and e.detail %}<a href="/admin/transcripts/{{ e.detail }}">session transcript #{{ e.detail }}</a>
+        {% else %}<code>{{ e.detail or '' }}</code>{% endif %}</td>
     <td>{{ 'ok' if e.success else ('failed' ~ (': ' ~ e.error if e.error else '')) }}</td>
     <td>{{ e.duration_ms if e.duration_ms is not none else '' }}</td>
   </tr>

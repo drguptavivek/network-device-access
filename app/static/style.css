@@ -36,3 +36,4 @@ pre.secret { background:#10161d; color:#e6edf3; padding:1rem; border-radius:6px;
 ul.results { margin:0; padding-left:1.2rem; }
 table.audit td { font-size:12.5px; } table.audit tr.fail td { background:#fff5f4; }
 code { font-family:ui-monospace, monospace; font-size:12.5px; }
+pre.terminal { background:#10161d; color:#d6e2ee; padding:1rem; border-radius:6px; overflow:auto; max-height:75vh; font-size:12.5px; white-space:pre-wrap; }
