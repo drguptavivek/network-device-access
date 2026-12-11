@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import re
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -25,7 +26,7 @@ from .devices import (COMMON_PLATFORMS, DEVICE_TYPES, PROTOCOL_LABELS, SECRET_FI
                       host_key_fingerprint, load_secrets, merge_secrets, protocols_of, public_view, redact,
                       validate_device)
 from .http_api import HttpGateway, RequestRejected, classify_http_error
-from .ssh import ConnectionRegistry, SSHExecutor
+from .ssh import SessionPool, SSHExecutor
 from .vault import AgentToken, BadPassphrase, NotInitialized, RateLimited, Vault
 from .vsphere import QueryRejected, VSphereGateway
 
@@ -40,6 +41,19 @@ class ExecuteRequest(BaseModel):
     timeout: int = Field(default=30, ge=1)
     protocol: Literal["ssh", "winrm"] | None = None  # default: first enabled (winrm on Windows types)
     parse: bool = False  # Cisco only: also return Genie-parsed structured output
+    shell: bool = False  # servers: run in a persistent interactive shell instead of a one-shot exec channel
+    expect: str | None = Field(default=None, max_length=200)  # regex for a custom prompt to stop at
+    reset: bool = False  # close this token's session to the device first and start a fresh one
+
+    @field_validator("expect")
+    @classmethod
+    def valid_regex(cls, v: str | None) -> str | None:
+        if v is not None:
+            try:
+                re.compile(v)
+            except re.error as exc:
+                raise ValueError(f"expect is not a valid regular expression: {exc}") from exc
+        return v
 
     @field_validator("command")
     @classmethod
@@ -72,22 +86,24 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
     settings = settings or Settings.from_env()
     db = Database(settings.db_path)
     vault = Vault(settings, db)
-    registry = ConnectionRegistry()
+    pool = SessionPool(idle_seconds=settings.ssh_session_idle_seconds)
 
     def pin_host_key(device_id: str, key_line: str) -> None:
         db.set_host_key(device_id, key_line)
         db.audit(actor="gateway", action="ssh.hostkey.pinned", device_id=device_id, success=True,
                  detail=host_key_fingerprint(key_line))
 
-    ssh = SSHExecutor(settings.data_dir, settings.max_output_bytes, registry, pin_host_key)
+    ssh = SSHExecutor(settings.data_dir, settings.max_output_bytes, pool, pin_host_key)
     http = HttpGateway(settings.max_output_bytes, verify_tls=settings.verify_tls, transport=http_transport)
     vsphere = VSphereGateway(settings.max_output_bytes, verify_tls=settings.verify_tls)
-    for cb in (registry.close_all, http.close_all, vsphere.close_all):
+    for cb in (pool.close_all, http.close_all, vsphere.close_all):
         vault.on_lock(cb)
 
     @asynccontextmanager
     async def lifespan(_app):
+        pool.start(valid_owners=lambda: {t.id for t in vault.list_tokens()})
         yield
+        pool.stop()
         vault.lock()  # log out of device sessions on shutdown
 
     app = FastAPI(title="Credential Gateway", version="0.1.0", lifespan=lifespan,
@@ -173,7 +189,8 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
         timeout = min(body.timeout, settings.max_timeout)
         start = time.monotonic()
         if protocol == "ssh":
-            result = ssh.execute(device, secrets, body.command, timeout)
+            result = ssh.execute(device, secrets, body.command, timeout, owner=token.id,
+                                 shell=body.shell, expect=body.expect, reset=body.reset)
         else:
             result = windows.execute(device, secrets, body.command, timeout, settings.max_output_bytes,
                                      settings.verify_tls)
@@ -190,7 +207,8 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
         db.audit(actor=token.actor, action=f"{protocol}.execute", device_id=device_id,
                  detail=redact(body.command, secrets), success=result.success, duration_ms=ms,
                  error=result.error_type)
-        return {"device_id": device_id, "protocol": protocol, "success": result.success, "output": result.output,
+        return {"device_id": device_id, "protocol": protocol, "mode": result.mode,
+                "session_reused": result.session_reused, "success": result.success, "output": result.output,
                 "error": result.error, "error_type": result.error_type, "exit_code": result.exit_code,
                 "truncated": result.truncated, "duration_ms": ms,
                 **({"parsed": parsed, "parse_error": parse_error} if body.parse else {})}
@@ -440,6 +458,7 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
     @app.post("/admin/tokens/{token_id}/revoke")
     def revoke_token(token_id: str, _s=Depends(admin)):
         ok = vault.revoke_token(token_id)
+        pool.drop_where(lambda key: key[0] == token_id)  # close that agent's SSH sessions now
         db.audit(actor="admin", action="token.revoke", detail=token_id, success=ok)
         return RedirectResponse("/admin/tokens", status_code=303)
 

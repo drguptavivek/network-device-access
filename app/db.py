@@ -115,7 +115,8 @@ class Database:
 
     def set_host_key(self, device_id: str, host_key: str | None) -> None:
         with self._cursor() as c:
-            c.execute("UPDATE devices SET host_key=?, updated_at=? WHERE id=?", (host_key, now_iso(), device_id))
+            # updated_at is deliberately unchanged: pinning a key must not invalidate open sessions
+            c.execute("UPDATE devices SET host_key=? WHERE id=?", (host_key, device_id))
 
     def delete_device(self, device_id: str) -> None:
         with self._cursor() as c:

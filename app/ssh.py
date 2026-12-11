@@ -1,4 +1,9 @@
-"""SSH command execution: Netmiko for network operating systems, Paramiko for everything else.
+"""SSH command execution: Netmiko for network operating systems and interactive shells,
+Paramiko for one-shot commands on servers.
+
+Connections are kept open and reused, per agent token and device, so consecutive /execute
+calls run in the same logged-in session: faster, and CLI state (contexts, `cd`, answered
+prompts) carries over. Idle sessions close automatically; locking closes all of them.
 
 Host keys are pinned automatically on the first successful connection (trust on first use)
 and checked on every later connection. Clearing the key in the admin UI re-pins it.
@@ -13,13 +18,16 @@ import socket
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
 import paramiko
 
 from .devices import scrub_output
+
+SHELL_PROMPT = "gw-shell$ "
+SHELL_DRIVER = {"linux": "linux", "esxi": "linux", "proxmox": "linux", "vcenter": "linux"}  # else "generic"
 
 
 @dataclass
@@ -30,32 +38,118 @@ class ExecResult:
     error_type: str | None = None
     exit_code: int | None = None
     truncated: bool = False
+    mode: str | None = None  # "exec" (one-shot channel), "cli" (network CLI) or "shell"
+    session_reused: bool = False
 
 
-class ConnectionRegistry:
-    """Tracks open connections so Lock can close them."""
+# --- session pool ---------------------------------------------------------------------------
 
-    def __init__(self):
-        self._items: set = set()
+@dataclass
+class _Session:
+    conn: object
+    mode: str
+    device_version: str | None
+    last_used: float = field(default_factory=time.monotonic)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    at_custom_prompt: bool = False  # last command stopped at an `expect` prompt awaiting an answer
+
+    def close(self) -> None:
+        try:
+            (getattr(self.conn, "disconnect", None) or self.conn.close)()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+class SessionPool:
+    """Open SSH connections keyed by (owner, device_id, mode). Owner is the agent token id."""
+
+    def __init__(self, idle_seconds: int = 300, max_sessions: int = 20):
+        self.idle_seconds = idle_seconds
+        self.max_sessions = max_sessions
+        self._sessions: dict[tuple, _Session] = {}
         self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
 
-    def add(self, conn) -> None:
+    def acquire(self, key: tuple, device: dict, connect: Callable[[], object], alive: Callable[[object], bool],
+                mode: str) -> tuple[_Session, bool]:
+        """Return (session, reused) with the session's lock held; caller must call release()."""
         with self._lock:
-            self._items.add(conn)
+            session = self._sessions.get(key)
+            if session and session.device_version != device.get("updated_at"):
+                self._sessions.pop(key).close()  # device edited: credentials or host may have changed
+                session = None
+            if session is None and len(self._sessions) >= self.max_sessions:
+                self._evict_one()
+        if session is not None:
+            session.lock.acquire()
+            if alive(session.conn):
+                session.last_used = time.monotonic()
+                return session, True
+            session.lock.release()
+            self.drop(key)
+        session = _Session(connect(), mode, device.get("updated_at"))
+        session.lock.acquire()
+        with self._lock:
+            old = self._sessions.pop(key, None)
+            self._sessions[key] = session
+        if old:
+            old.close()
+        return session, False
 
-    def discard(self, conn) -> None:
+    @staticmethod
+    def release(session: _Session) -> None:
+        session.last_used = time.monotonic()
+        session.lock.release()
+
+    def _evict_one(self) -> None:
+        idle = [(s.last_used, k) for k, s in self._sessions.items() if not s.lock.locked()]
+        if idle:
+            self._sessions.pop(min(idle)[1]).close()
+
+    def drop(self, key: tuple) -> None:
         with self._lock:
-            self._items.discard(conn)
+            session = self._sessions.pop(key, None)
+        if session:
+            session.close()
+
+    def drop_where(self, predicate: Callable[[tuple], bool]) -> None:
+        with self._lock:
+            keys = [k for k in self._sessions if predicate(k)]
+            sessions = [self._sessions.pop(k) for k in keys]
+        for s in sessions:
+            s.close()
 
     def close_all(self) -> None:
-        with self._lock:
-            items, self._items = list(self._items), set()
-        for conn in items:
-            try:
-                (getattr(conn, "disconnect", None) or conn.close)()
-            except Exception:  # noqa: BLE001
-                pass
+        self.drop_where(lambda _k: True)
 
+    def sweep(self, valid_owners: Callable[[], set[str]] | None = None) -> None:
+        now = time.monotonic()
+        owners = valid_owners() if valid_owners else None
+        self.drop_where(lambda k: (not self._sessions[k].lock.locked()
+                                   and (now - self._sessions[k].last_used > self.idle_seconds
+                                        or (owners is not None and k[0] not in owners))))
+
+    def keys(self) -> list[tuple]:
+        with self._lock:
+            return list(self._sessions)
+
+    def start(self, valid_owners: Callable[[], set[str]], interval: float = 15) -> None:
+        def loop():
+            while not self._stop.wait(interval):
+                try:
+                    self.sweep(valid_owners)
+                except Exception:  # noqa: BLE001
+                    pass
+        self._thread = threading.Thread(target=loop, name="ssh-session-sweeper", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self.close_all()
+
+
+# --- helpers --------------------------------------------------------------------------------
 
 def _known_host_name(host: str, port: int) -> str:
     return host if port == 22 else f"[{host}]:{port}"
@@ -91,32 +185,72 @@ def _classify(exc: Exception) -> str:
     return "error"
 
 
+def _paramiko_alive(client) -> bool:
+    transport = client.get_transport()
+    return bool(transport and transport.is_active())
+
+
+def _netmiko_alive(conn) -> bool:
+    try:
+        return bool(conn.is_alive())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+# --- executor -------------------------------------------------------------------------------
+
 class SSHExecutor:
-    def __init__(self, data_dir: Path, max_output_bytes: int, registry: ConnectionRegistry,
+    def __init__(self, data_dir: Path, max_output_bytes: int, pool: SessionPool,
                  pin_host_key: Callable[[str, str], None]):
         self.tmp_dir = data_dir / "tmp"
         self.tmp_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.max_bytes = max_output_bytes
-        self.registry = registry
+        self.pool = pool
         self.pin_host_key = pin_host_key  # (device_id, "ssh-ed25519 AAAA...") -> None
 
-    # --- public ------------------------------------------------------------
-    def execute(self, device: dict, secrets: dict, command: str, timeout: int) -> ExecResult:
+    def execute(self, device: dict, secrets: dict, command: str, timeout: int, *, owner: str,
+                shell: bool = False, expect: str | None = None, reset: bool = False) -> ExecResult:
+        """Run one command in the (owner, device) session, opening it if needed."""
+        if device.get("platform"):
+            mode, driver = "cli", device["platform"]
+        elif shell or expect:
+            mode, driver = "shell", SHELL_DRIVER.get(device["device_type"], "generic")
+        else:
+            mode, driver = "exec", None
+        key = (owner, device["id"], mode)
+        if reset:
+            self.pool.drop(key)
+        if mode == "exec":
+            connect = lambda: self._paramiko_connect(device, secrets, min(timeout, 30))  # noqa: E731
+            alive = _paramiko_alive
+        else:
+            connect = lambda: self._netmiko_connect(device, secrets, min(timeout, 30), driver)  # noqa: E731
+            alive = _netmiko_alive
         try:
-            if device.get("platform"):
-                result = self._netmiko(device, secrets, command, timeout)
+            session, reused = self.pool.acquire(key, device, connect, alive, mode)
+        except Exception as exc:  # noqa: BLE001 - connection/login failure
+            return ExecResult(False, "", scrub_output(f"{type(exc).__name__}: {exc}", secrets), _classify(exc),
+                              mode=mode)
+        try:
+            if mode == "exec":
+                result = self._exec(session.conn, command, timeout)
             else:
-                result = self._paramiko(device, secrets, command, timeout)
-        except Exception as exc:  # noqa: BLE001 - convert every failure into a structured result
-            return ExecResult(False, "", scrub_output(f"{type(exc).__name__}: {exc}", secrets), _classify(exc))
+                result = self._send(session, command, timeout, expect)
+        except Exception as exc:  # noqa: BLE001 - session is suspect: discard it
+            self.pool.release(session)
+            self.pool.drop(key)
+            return ExecResult(False, "", scrub_output(f"{type(exc).__name__}: {exc}", secrets), _classify(exc),
+                              mode=mode, session_reused=reused)
+        self.pool.release(session)
         result.output = scrub_output(result.output, secrets)
+        result.mode, result.session_reused = mode, reused
         return result
 
     def test(self, device: dict, secrets: dict, timeout: int = 15) -> ExecResult:
-        """Connect and authenticate without running a command."""
+        """Connect and authenticate without running a command (no pooling)."""
         try:
             if device.get("platform"):
-                conn = self._netmiko_connect(device, secrets, timeout)
+                conn = self._netmiko_connect(device, secrets, timeout, device["platform"])
                 prompt = conn.find_prompt()
                 conn.disconnect()
                 return ExecResult(True, f"Connected; prompt {prompt!r}")
@@ -125,7 +259,7 @@ class SSHExecutor:
         except Exception as exc:  # noqa: BLE001
             return ExecResult(False, "", scrub_output(f"{type(exc).__name__}: {exc}", secrets), _classify(exc))
 
-    # --- paramiko ------------------------------------------------------------
+    # --- paramiko: one-shot exec channels on a reused connection -----------------------------
     def _paramiko_connect(self, device: dict, secrets: dict, timeout: int) -> paramiko.SSHClient:
         client = paramiko.SSHClient()
         if device.get("host_key"):
@@ -145,19 +279,16 @@ class SSHExecutor:
             self.pin_host_key(device["id"], _key_line(client.get_transport().get_remote_server_key()))
         return client
 
-    def _paramiko(self, device: dict, secrets: dict, command: str, timeout: int) -> ExecResult:
-        client = self._paramiko_connect(device, secrets, min(timeout, 30))
-        self.registry.add(client)
+    def _exec(self, client: paramiko.SSHClient, command: str, timeout: int) -> ExecResult:
+        chan = client.get_transport().open_session(timeout=timeout)
+        chan.settimeout(1.0)
+        chan.exec_command(command)
+        out, err = bytearray(), bytearray()
+        truncated = False
+        deadline = time.monotonic() + timeout
         try:
-            chan = client.get_transport().open_session(timeout=timeout)
-            chan.settimeout(1.0)
-            chan.exec_command(command)
-            out, err = bytearray(), bytearray()
-            truncated = False
-            deadline = time.monotonic() + timeout
             while True:
                 if time.monotonic() > deadline:
-                    chan.close()
                     return ExecResult(False, out.decode(errors="replace"), f"Command timed out after {timeout}s",
                                       "timeout", truncated=truncated)
                 progressed = False
@@ -175,20 +306,19 @@ class SSHExecutor:
                 if not progressed:
                     time.sleep(0.05)
             exit_code = chan.recv_exit_status()
-            output = bytes(out[: self.max_bytes]).decode(errors="replace")
-            error = bytes(err).decode(errors="replace") or None
-            return ExecResult(exit_code == 0, output, error, None if exit_code == 0 else "nonzero_exit",
-                              exit_code=exit_code, truncated=truncated)
         finally:
-            self.registry.discard(client)
-            client.close()
+            chan.close()
+        output = bytes(out[: self.max_bytes]).decode(errors="replace")
+        error = bytes(err).decode(errors="replace") or None
+        return ExecResult(exit_code == 0, output, error, None if exit_code == 0 else "nonzero_exit",
+                          exit_code=exit_code, truncated=truncated)
 
-    # --- netmiko -------------------------------------------------------------
-    def _netmiko_connect(self, device: dict, secrets: dict, timeout: int):
+    # --- netmiko: persistent CLI / shell sessions ------------------------------------------------
+    def _netmiko_connect(self, device: dict, secrets: dict, timeout: int, driver: str):
         from netmiko import ConnectHandler  # imported lazily: slow import
 
         kwargs = dict(
-            device_type=device["platform"], host=device["host"], port=device["port"],
+            device_type=driver, host=device["host"], port=device["port"],
             username=device.get("username") or "", password=secrets.get("password") or "",
             secret=secrets.get("enable_password") or "", pkey=_load_pkey(secrets),
             use_keys=bool(secrets.get("private_key")), allow_agent=False, system_host_keys=False,
@@ -198,26 +328,35 @@ class SSHExecutor:
             conn = ConnectHandler(**kwargs, ssh_strict=False)
             key = conn.remote_conn_pre.get_transport().get_remote_server_key()
             self.pin_host_key(device["id"], _key_line(key))
-            return conn
-        fd, known_hosts = tempfile.mkstemp(dir=self.tmp_dir, prefix="kh-")
-        try:
-            with os.fdopen(fd, "w") as fh:
-                fh.write(f"{_known_host_name(device['host'], device['port'])} {device['host_key']}\n")
-            return ConnectHandler(**kwargs, ssh_strict=True, alt_host_keys=True, alt_key_file=known_hosts)
-        finally:
-            os.unlink(known_hosts)
+        else:
+            fd, known_hosts = tempfile.mkstemp(dir=self.tmp_dir, prefix="kh-")
+            try:
+                with os.fdopen(fd, "w") as fh:
+                    fh.write(f"{_known_host_name(device['host'], device['port'])} {device['host_key']}\n")
+                conn = ConnectHandler(**kwargs, ssh_strict=True, alt_host_keys=True, alt_key_file=known_hosts)
+            finally:
+                os.unlink(known_hosts)
+        if device.get("use_enable") and secrets.get("enable_password"):
+            conn.enable()
+        if driver == "linux":
+            # A fixed prompt, so `cd` (which changes the default bash prompt) cannot confuse prompt detection.
+            conn.send_command_timing(f"export PS1='{SHELL_PROMPT}' PROMPT_COMMAND=''", strip_prompt=False)
+            conn.set_base_prompt()
+        return conn
 
-    def _netmiko(self, device: dict, secrets: dict, command: str, timeout: int) -> ExecResult:
-        conn = self._netmiko_connect(device, secrets, min(timeout, 30))
-        self.registry.add(conn)
-        try:
-            if device.get("use_enable") and secrets.get("enable_password"):
-                conn.enable()
-            output = conn.send_command(command, read_timeout=timeout)
-            truncated = len(output.encode()) > self.max_bytes
-            if truncated:
-                output = output.encode()[: self.max_bytes].decode(errors="ignore")
-            return ExecResult(True, output, truncated=truncated)
-        finally:
-            self.registry.discard(conn)
-            conn.disconnect()
+    def _send(self, session: _Session, command: str, timeout: int, expect: str | None) -> ExecResult:
+        conn = session.conn
+        # Answering a pending prompt: don't let Netmiko probe the prompt first (it would send an
+        # Enter, which the waiting program would take as an empty answer).
+        kwargs = {"auto_find_prompt": False} if session.at_custom_prompt else {}
+        if expect:
+            # Stop at a custom prompt (e.g. "[y/n]" or "Password:"); the next call can answer it.
+            output = conn.send_command(command, expect_string=expect, read_timeout=timeout, strip_prompt=False,
+                                       **kwargs)
+        else:
+            output = conn.send_command(command, read_timeout=timeout, **kwargs)
+        session.at_custom_prompt = bool(expect)
+        truncated = len(output.encode()) > self.max_bytes
+        if truncated:
+            output = output.encode()[: self.max_bytes].decode(errors="ignore")
+        return ExecResult(True, output, truncated=truncated)

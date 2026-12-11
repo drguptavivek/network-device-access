@@ -42,8 +42,20 @@ If it is not, stop and ask the user for a new token. Do not try to work around i
 ### `/execute`
 
 ```json
-{"command": "show interface brief", "timeout": 30, "protocol": "ssh", "parse": false}
+{"command": "show interface brief", "timeout": 30, "protocol": "ssh", "parse": false,
+ "shell": false, "expect": null, "reset": false}
 ```
+
+**Sessions are automatic.** Your SSH connection to a device stays open between calls, for your token
+only, and closes after 5 idle minutes. Consecutive calls are much faster, and on network devices CLI
+state carries over. `session_reused` in the response says whether the session was already open.
+
+* `shell: true` (servers: Linux, ESXi, Proxmox, iLO, …): run in a persistent interactive shell, so
+  `cd` and variables carry over between calls. Without it, each command runs in a fresh exec channel,
+  which returns a proper `exit_code`. Network devices always use a persistent CLI session.
+* `expect`: a regex for a prompt to stop at instead of the normal command prompt, e.g. `"\\[y/n\\]"` or
+  `"Password:"`. Your **next** call's `command` is sent as the answer.
+* `reset: true`: close your session to this device and start a fresh one first.
 
 * `command`: a single line. On Windows and Hyper-V it is a PowerShell script.
 * `protocol`: optional; `ssh` or `winrm`. The default is the device's first shell protocol (WinRM for
@@ -55,7 +67,8 @@ If it is not, stop and ask the user for a new token. Do not try to work around i
   `parsed` is `null` and `parse_error` says why. The raw `output` is always returned.
 
 ```json
-{"device_id": "core-sw-01", "protocol": "ssh", "success": true, "output": "...", "error": null,
+{"device_id": "core-sw-01", "protocol": "ssh", "mode": "cli", "session_reused": true,
+ "success": true, "output": "...", "error": null,
  "error_type": null, "exit_code": null, "truncated": false, "duration_ms": 420}
 ```
 

@@ -34,6 +34,7 @@ class Settings:
     default_token_ttl_minutes: int = 480
     max_token_ttl_minutes: int = 10_080
     admin_session_idle_minutes: int = 30
+    ssh_session_idle_seconds: int = 300
     verify_tls: bool = False  # most management interfaces use self-signed certificates
 
     @property
@@ -57,5 +58,6 @@ class Settings:
             default_token_ttl_minutes=int(os.environ.get("GATEWAY_DEFAULT_TOKEN_TTL_MINUTES", 480)),
             max_token_ttl_minutes=int(os.environ.get("GATEWAY_MAX_TOKEN_TTL_MINUTES", 10_080)),
             admin_session_idle_minutes=int(os.environ.get("GATEWAY_ADMIN_IDLE_MINUTES", 30)),
+            ssh_session_idle_seconds=int(os.environ.get("GATEWAY_SSH_SESSION_IDLE_SECONDS", 300)),
             verify_tls=_env_bool("GATEWAY_VERIFY_TLS", False),
         )

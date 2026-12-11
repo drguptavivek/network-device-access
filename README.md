@@ -131,7 +131,7 @@ could read the process memory or tamper with the database.
 ## Development
 
 ```bash
-uv sync --extra cisco && uv run pytest   # 55 tests; devices and vendor libraries are mocked
+uv sync --extra cisco && uv run pytest   # 59 tests; devices and vendor libraries are mocked
 ```
 
 Code map: `app/server.py` (routes), `app/vault.py` (unlock, tokens), `app/crypto.py`, `app/db.py`,
@@ -157,4 +157,3 @@ still accepts.
 * vCenter event queries (EventManager)
 * IPMI for BMCs without Redfish
 * Kerberos/CredSSP for WinRM
-* Interactive (stateful) SSH sessions

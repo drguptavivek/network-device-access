@@ -42,6 +42,7 @@ class FakeChannel:
 class FakeClient:
     def __init__(self, channel): self.channel, self.closed = channel, False
     def get_transport(self): return self
+    def is_active(self): return not self.closed
     def open_session(self, timeout=None): return self.channel
     def close(self): self.closed = True
 
@@ -139,8 +140,15 @@ class FakeNetmiko:
         FakeNetmiko.instances.append(self)
 
     def enable(self): self.enabled = True
-    def send_command(self, cmd, read_timeout): return f"output of {cmd}"
+    def is_alive(self): return not self.disconnected
+    def send_command_timing(self, cmd, **kw): self.timing = getattr(self, "timing", []) + [cmd]; return ""
+    def set_base_prompt(self): return "gw-shell"
     def disconnect(self): self.disconnected = True
+
+    def send_command(self, cmd, read_timeout, expect_string=None, strip_prompt=True, auto_find_prompt=True):
+        self.sent = getattr(self, "sent", []) + [(cmd, expect_string)]
+        self.probes = getattr(self, "probes", []) + [auto_find_prompt]
+        return f"output of {cmd}"
 
 
 def test_netmiko_execute_strict_host_keys_no_enable(client, admin, monkeypatch):
@@ -155,7 +163,9 @@ def test_netmiko_execute_strict_host_keys_no_enable(client, admin, monkeypatch):
     assert conn.kwargs["device_type"] == "aruba_aoscx" and conn.kwargs["port"] == 2222
     assert conn.kwargs["ssh_strict"] is True and conn.kwargs["system_host_keys"] is False
     assert conn.known_hosts.strip() == f"[10.0.0.1]:2222 {HOST_KEY}"
-    assert conn.enabled is False and conn.disconnected is True
+    assert conn.enabled is False and conn.disconnected is False  # session kept open for the next command
+    client.post("/lock", data={"csrf": admin})
+    assert conn.disconnected is True
 
 
 def test_cisco_ios_first_connection_pins_and_enable_is_opt_in(client, admin, app, monkeypatch):
@@ -170,6 +180,89 @@ def test_cisco_ios_first_connection_pins_and_enable_is_opt_in(client, admin, app
     assert app.state.db.get_device("rtr-01")["host_key"].startswith("ecdsa-sha2-nistp256 ")
 
 
+# --- Persistent sessions ---------------------------------------------------------------------
+
+def test_exec_sessions_reused_per_token(client, linux, admin, app, monkeypatch):
+    connects = []
+
+    def fake_connect(self, device, secrets, timeout):
+        connects.append(device["id"])
+        return FakeClient(FakeChannel(b"ok\n"))
+
+    monkeypatch.setattr(SSHExecutor, "_paramiko_connect", fake_connect)
+    first = run(client, linux, "web-01", command="uptime")
+    second = run(client, linux, "web-01", command="uptime")
+    assert first["session_reused"] is False and second["session_reused"] is True
+    assert first["mode"] == second["mode"] == "exec" and len(connects) == 1
+    other = new_token(client, admin, name="other-agent")
+    assert run(client, other, "web-01", command="uptime")["session_reused"] is False  # tokens never share
+    assert run(client, linux, "web-01", command="uptime", reset=True)["session_reused"] is False
+    assert len(connects) == 3
+
+
+def test_dead_connection_is_replaced(client, linux, monkeypatch):
+    clients = []
+
+    def fake_connect(self, device, secrets, timeout):
+        clients.append(FakeClient(FakeChannel(b"ok\n")))
+        return clients[-1]
+
+    monkeypatch.setattr(SSHExecutor, "_paramiko_connect", fake_connect)
+    run(client, linux, "web-01", command="uptime")
+    clients[-1].closed = True  # e.g. device rebooted or dropped the idle connection
+    body = run(client, linux, "web-01", command="uptime")
+    assert body["success"] and body["session_reused"] is False and len(clients) == 2
+
+
+def test_cli_state_expect_and_shell_mode(client, admin, monkeypatch):
+    monkeypatch.setattr(netmiko, "ConnectHandler", FakeNetmiko)
+    add_device(client, admin, id="core-sw-01", name="Core", host="10.0.0.1", device_type="aruba_cx",
+               username="ro", password="SwitchPass-123", host_key=HOST_KEY)
+    add_device(client, admin, id="esx01", name="ESXi", host="10.4.0.11", device_type="esxi",
+               protocols=["ssh"], username="ro", password="EsxPass-123", host_key=HOST_KEY)
+    token = new_token(client, admin)
+    n = len(FakeNetmiko.instances)
+    run(client, token, "core-sw-01", command="show vlan")
+    body = run(client, token, "core-sw-01", command="copy running-config tftp://x", expect=r"\[y/n\]")
+    conn = FakeNetmiko.instances[-1]
+    assert len(FakeNetmiko.instances) == n + 1 and body["session_reused"] and body["mode"] == "cli"
+    assert conn.sent == [("show vlan", None), ("copy running-config tftp://x", r"\[y/n\]")]
+    run(client, token, "core-sw-01", command="n")  # the answer goes straight to the waiting prompt
+    assert conn.probes == [True, True, False]
+    shell = run(client, token, "esx01", command="cd /var/log", shell=True)
+    assert shell["mode"] == "shell" and FakeNetmiko.instances[-1].kwargs["device_type"] == "linux"
+    assert FakeNetmiko.instances[-1].timing[0].startswith("export PS1=")  # fixed prompt survives `cd`
+    assert run(client, token, "esx01", command="ls", shell=True)["session_reused"] is True
+    bad = client.post("/api/devices/esx01/execute", json={"command": "x", "expect": "("}, headers=bearer(token))
+    assert bad.status_code == 422
+
+
+def test_sessions_closed_on_idle_revoke_and_lock(client, admin, app, monkeypatch):
+    monkeypatch.setattr(netmiko, "ConnectHandler", FakeNetmiko)
+    add_device(client, admin, id="core-sw-01", name="Core", host="10.0.0.1", device_type="aruba_cx",
+               username="ro", password="SwitchPass-123", host_key=HOST_KEY)
+    pool = app.state.ssh.pool
+    token = new_token(client, admin)
+    run(client, token, "core-sw-01", command="show vlan")
+    conn = FakeNetmiko.instances[-1]
+    pool.idle_seconds = 0
+    pool.sweep()
+    assert conn.disconnected and pool.keys() == []
+    pool.idle_seconds = 300
+
+    run(client, token, "core-sw-01", command="show vlan")
+    conn = FakeNetmiko.instances[-1]
+    token_id = next(iter(pool.keys()))[0]
+    client.post(f"/admin/tokens/{token_id}/revoke", data={"csrf": admin})
+    assert conn.disconnected and pool.keys() == []
+
+    token = new_token(client, admin)
+    run(client, token, "core-sw-01", command="show vlan")
+    conn = FakeNetmiko.instances[-1]
+    client.post("/lock", data={"csrf": admin})
+    assert conn.disconnected and pool.keys() == []
+
+
 # --- Cisco structured parsing (Genie) ----------------------------------------------------------
 
 IOS_IP_BRIEF = """Interface              IP-Address      OK? Method Status                Protocol
@@ -181,7 +274,7 @@ Vlan10                 10.10.0.1       YES manual up                    up
 def test_cisco_parse(client, admin, monkeypatch):
     pytest.importorskip("genie")
     monkeypatch.setattr(netmiko, "ConnectHandler", FakeNetmiko)
-    monkeypatch.setattr(FakeNetmiko, "send_command", lambda self, cmd, read_timeout: IOS_IP_BRIEF)
+    monkeypatch.setattr(FakeNetmiko, "send_command", lambda self, cmd, read_timeout, **kw: IOS_IP_BRIEF)
     add_device(client, admin, id="rtr-01", name="Router", host="10.0.0.254", device_type="cisco_ios",
                username="ro", password="IosPass-123", host_key=HOST_KEY)
     token = new_token(client, admin)
