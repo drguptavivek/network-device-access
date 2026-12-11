@@ -11,25 +11,32 @@ from pypsrp.client import Client
 
 from .devices import scrub_output
 from .ssh import ExecResult
+from .tls import Pinning, endpoint, is_mismatch
 
 
-def _client(device: dict, secrets: dict, timeout: int, verify: bool) -> Client:
+def _client(device: dict, secrets: dict, timeout: int, tls: Pinning) -> Client:
     port = device.get("winrm_port") or 5985
-    return Client(
+    client = Client(
         device["host"], port=port, ssl=port == 5986, auth="ntlm", encryption="auto",
         username=device.get("username") or "", password=secrets.get("password") or "",
-        cert_validation=verify, connection_timeout=min(timeout, 30), operation_timeout=timeout,
+        cert_validation=tls.verify_tls, connection_timeout=min(timeout, 30), operation_timeout=timeout,
         read_timeout=timeout + 10,
     )
+    if port == 5986 and tls.pinning:  # HTTPS: pin the certificate before NTLM sends anything
+        transport = client.wsman.transport
+        transport.session = transport._build_session()
+        tls.pin_session(transport.session, tls.context(device, endpoint(device["host"], port)))
+    return client
 
 
 def execute(device: dict, secrets: dict, script: str, timeout: int, max_bytes: int,
-            verify: bool = False) -> ExecResult:
+            tls: Pinning | None = None) -> ExecResult:
     try:
-        output, streams, had_errors = _client(device, secrets, timeout, verify).execute_ps(script)
+        output, streams, had_errors = _client(device, secrets, timeout, tls or Pinning(False)).execute_ps(script)
     except Exception as exc:  # noqa: BLE001
         name, text = type(exc).__name__, str(exc)
-        kind = ("auth_failed" if "Authentication" in name or "401" in text or "credentials" in text.lower()
+        kind = ("certificate_mismatch" if is_mismatch(exc)
+                else "auth_failed" if "Authentication" in name or "401" in text or "credentials" in text.lower()
                 else "timeout" if "Timeout" in name or "timed out" in text
                 else "connection_error")
         return ExecResult(False, "", scrub_output(f"{name}: {text}", secrets), kind)
@@ -43,9 +50,9 @@ def execute(device: dict, secrets: dict, script: str, timeout: int, max_bytes: i
                       truncated=truncated)
 
 
-def test(device: dict, secrets: dict, timeout: int = 15, verify: bool = False) -> ExecResult:
+def test(device: dict, secrets: dict, timeout: int = 15, tls: Pinning | None = None) -> ExecResult:
     result = execute(device, secrets, '"PowerShell $($PSVersionTable.PSVersion) on $env:COMPUTERNAME"',
-                     timeout, 4096, verify)
+                     timeout, 4096, tls)
     if result.success:
         result.output = "Connected; " + result.output.strip()
     return result

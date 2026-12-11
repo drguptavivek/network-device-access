@@ -403,7 +403,12 @@ class FakePsrp:
     result = ('[{"Name":"vm1","State":2}]', None, False)
 
     def __init__(self, server, **kw):
+        import requests
+
         FakePsrp.calls.append({"server": server, **kw})
+        transport = type("Transport", (), {"session": None, "_build_session": lambda self: requests.Session()})()
+        self.wsman = type("WSMan", (), {"transport": transport})()
+        FakePsrp.calls[-1]["wsman"] = self.wsman
 
     def execute_ps(self, script):
         FakePsrp.calls[-1]["script"] = script
@@ -439,6 +444,8 @@ def test_winrm_powershell_error(client, admin, monkeypatch):
     body = run(client, token, "win-02", command="Get-VM -Name nope")
     assert body["success"] is False and body["error_type"] == "powershell_error"
     assert "unable to find" in body["error"] and FakePsrp.calls[-1]["ssl"] is True
+    adapter = FakePsrp.calls[-1]["wsman"].transport.session.get_adapter("https://10.3.0.6:5986/wsman")
+    assert type(adapter).__name__ == "PinnedAdapter"  # HTTPS WinRM: certificate pinned before NTLM
 
 
 def test_execute_protocol_must_be_enabled(client, admin):
@@ -584,7 +591,9 @@ def test_ilo_via_hpe_library(client, admin, monkeypatch):
     body = api(client, token, "ilo-01", path="/redfish/v1/Systems/1", params={"$expand": "."})
     rf = FakeRedfish.instances[-1]
     assert body["success"] and body["body"]["Model"].startswith("ProLiant")
+    ctx = rf.kw.pop("ssl_context")
     assert rf.kw == {"base_url": "https://10.2.0.10", "username": "ro", "password": "IloPass-123"}
+    assert type(ctx).__name__ == "PinnedContext" and ctx.pin_label == "ilo-01 (10.2.0.10:443)"
     assert rf.logged_in == "session" and rf.gets == [("/redfish/v1/Systems/1", {"$expand": "."})]
     api(client, token, "ilo-01", path="/redfish/v1/Chassis")
     assert len(FakeRedfish.instances) == 1  # session reused
@@ -648,7 +657,10 @@ class FakeProxmox:
     instances = []
 
     def __init__(self, **kw):
+        import requests
+
         self.kw, self.paths = kw, []
+        self._store = {"session": requests.Session()}
         FakeProxmox.instances.append(self)
 
     def get(self, path, **params):
@@ -668,6 +680,8 @@ def test_proxmox_via_proxmoxer_token(client, admin, monkeypatch):
     assert p.kw["user"] == "ro@pve" and p.kw["token_name"] == "agent" and p.kw["token_value"] == "0000-1111"
     assert p.kw["port"] == 8006 and p.kw["verify_ssl"] is False
     assert p.paths == [("/nodes", {"type": "node"})]
+    adapter = p._store["session"].get_adapter("https://pve.example.org:8006/api2/json/nodes")
+    assert type(adapter).__name__ == "PinnedAdapter"
 
 
 # --- vSphere ----------------------------------------------------------------------------------

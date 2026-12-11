@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import re
-import ssl
 import threading
 from urllib.parse import urlsplit
 
@@ -67,9 +66,11 @@ def _encoder():
 
 
 class VSphereGateway:
-    def __init__(self, max_output_bytes: int, verify_tls: bool = False):
+    def __init__(self, max_output_bytes: int, tls=None):
+        from .tls import Pinning
+
         self.max_bytes = max_output_bytes
-        self.verify = verify_tls
+        self.tls = tls or Pinning(False)
         self._sessions: dict[str, tuple[str | None, object]] = {}  # device_id -> (updated_at, si)
         self._lock = threading.Lock()
 
@@ -78,8 +79,9 @@ class VSphereGateway:
 
         parts = urlsplit(device["base_url"])
         return SmartConnect(host=parts.hostname, port=parts.port or 443, user=device.get("username") or "",
-                            pwd=secrets.get("password") or "", sslContext=ssl.create_default_context() if self.verify else None,
-                            disableSslCertValidation=not self.verify, httpConnectionTimeout=timeout)
+                            pwd=secrets.get("password") or "",
+                            sslContext=self.tls.url_context(device, device["base_url"]),
+                            disableSslCertValidation=False, httpConnectionTimeout=timeout)
 
     def _si(self, device: dict, secrets: dict, timeout: int, fresh: bool = False):
         with self._lock:

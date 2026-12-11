@@ -29,6 +29,7 @@ from typing import Callable
 
 from .console import ConsoleSessions, Refused, RunResult
 from .console import parse as _parse
+from .tls import Pinning, url_endpoint
 
 # Commands that are refused even when changes are allowed.
 BLOCKED_COMMANDS = {
@@ -111,17 +112,24 @@ class Runner:
     """Runs govc for one device: credentials only in its environment, a private GOVMOMI_HOME (so the
     login session is reused between commands and removed with the session)."""
 
-    def __init__(self, device: dict, secrets: dict, *, binary: str, verify_tls: bool, max_bytes: int):
+    def __init__(self, device: dict, secrets: dict, *, binary: str, tls: Pinning, max_bytes: int):
         if not device.get("username") or not secrets.get("password"):
             raise ValueError("Missing credentials for govc: username and password")
         self.binary, self.max_bytes = binary, max_bytes
+        ep = url_endpoint(device["base_url"])
+        pinned = tls.pin_now(device, ep)  # learn or check the certificate before govc sends the password
         self.home = tempfile.mkdtemp(prefix="govc-")  # 0700
         self.env = {
             "PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": self.home, "GOVMOMI_HOME": self.home,
             "GOVC_URL": device["base_url"], "GOVC_USERNAME": device["username"],
-            "GOVC_PASSWORD": secrets["password"], "GOVC_INSECURE": "false" if verify_tls else "true",
+            "GOVC_PASSWORD": secrets["password"], "GOVC_INSECURE": "false" if tls.verify_tls or pinned else "true",
             "GOVC_PERSIST_SESSION": "true", "TERM": "dumb", "LANG": "C.UTF-8",
         }
+        if pinned:  # govc then accepts only this certificate (unless a system CA vouches for it)
+            known_hosts = os.path.join(self.home, "tls_known_hosts")
+            with open(known_hosts, "w") as fh:
+                fh.write(f"{ep} {pinned}\n")
+            self.env["GOVC_TLS_KNOWN_HOSTS"] = known_hosts
         self.proc: subprocess.Popen | None = None
         self._cancelled = False
 
@@ -190,14 +198,15 @@ flags are not available. {changes}
 class GovcSessions(ConsoleSessions):
     tool = "govc"
     HELP = HELP
+    CERT_MISMATCH = "thumbprint does not match"
 
-    def __init__(self, pool, *, binary: str | None, verify_tls: bool, max_bytes: int, max_timeout: int,
+    def __init__(self, pool, *, binary: str | None, tls: Pinning, max_bytes: int, max_timeout: int,
                  audit: Callable[..., None]):
         super().__init__(pool, max_bytes=max_bytes, max_timeout=max_timeout, audit=audit)
-        self.binary, self.verify_tls = binary, verify_tls
+        self.binary, self.tls = binary, tls
 
     def make_runner(self, device: dict, secrets: dict) -> Runner:
-        return Runner(device, secrets, binary=govc_binary(self.binary), verify_tls=self.verify_tls,
+        return Runner(device, secrets, binary=govc_binary(self.binary), tls=self.tls,
                       max_bytes=self.max_bytes)
 
     def check(self, args: list[str], allow_changes: bool) -> str:

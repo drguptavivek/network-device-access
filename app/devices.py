@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 from netmiko.ssh_dispatcher import CLASS_MAPPER
 
 from . import crypto
+from .tls import parse_pins, validate_pins
 
 
 @dataclass(frozen=True)
@@ -155,6 +156,11 @@ def validate_device(form: dict, *, existing: dict | None = None) -> dict:
             raise ValidationError("Host key is not valid base64") from exc
     data["host_key"] = host_key
 
+    try:
+        data["tls_pins"] = validate_pins(form.get("tls_pins"))
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from exc
+
     data["notes"] = (form.get("notes") or "").strip()[:2000] or None
     data["enabled"] = 1 if form.get("enabled") in ("on", "1", "true", True) else 0
     data["use_enable"] = 1 if form.get("use_enable") in ("on", "1", "true", True) else 0
@@ -205,6 +211,7 @@ def public_view(device: dict, *, detail: bool = False) -> dict:
             username=device.get("username"),
             notes=device.get("notes"),
             ssh_host_key_pinned=bool(device.get("host_key")),
+            tls_certificates_pinned=sorted(parse_pins(device.get("tls_pins"))),
             changes_allowed=(bool(device.get("allow_changes"))
                              if set(CONSOLE_PROTOCOLS) & set(view["protocols"]) else None),
         )

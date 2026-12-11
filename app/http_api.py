@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from .devices import DEVICE_TYPES, scrub_output
+from .tls import Pinning, patch_module, using
 
 READ_METHODS = {"GET", "HEAD"}
 _BAD_PATH = re.compile(r"[\x00-\x20\x7f\\#]")
@@ -109,10 +110,11 @@ class HttpxClient:
 
     stateful = False  # True when the session can expire and must be re-established
 
-    def __init__(self, device: dict, secrets: dict, verify: bool, timeout: float, max_bytes: int,
+    def __init__(self, device: dict, secrets: dict, tls: Pinning, timeout: float, max_bytes: int,
                  transport: httpx.BaseTransport | None = None):
         self.device, self.secrets, self.max_bytes = device, secrets, max_bytes
-        self.http = httpx.Client(base_url=device["base_url"], verify=verify, follow_redirects=False,
+        self.http = httpx.Client(base_url=device["base_url"], verify=tls.url_context(device, device["base_url"]),
+                                 follow_redirects=False,
                                  timeout=timeout, transport=transport,
                                  headers={"User-Agent": "credential-gateway/0.1"})
         self.login()
@@ -209,12 +211,13 @@ class RedfishClient:
     """HPE python-ilorest-library (Redfish): session login/logout handled by the library.
     Works with iLO and with other standard Redfish controllers such as iDRAC."""
 
-    def __init__(self, device: dict, secrets: dict, verify: bool, timeout: float, max_bytes: int, **_):
+    def __init__(self, device: dict, secrets: dict, tls: Pinning, timeout: float, max_bytes: int, **_):
         from redfish import RedfishClient as _Client
 
         _need(device, secrets, "username", "password")
         self.device, self.secrets, self.max_bytes = device, secrets, max_bytes
-        self.rf = _Client(base_url=device["base_url"], username=device["username"], password=secrets["password"])
+        self.rf = _Client(base_url=device["base_url"], username=device["username"], password=secrets["password"],
+                          ssl_context=tls.url_context(device, device["base_url"]))
         self.rf.login(auth="session")
 
     def get(self, method: str, url: httpx.URL, params: dict, timeout: float) -> dict:
@@ -240,13 +243,17 @@ class RedfishClient:
         return [key] if isinstance(key, str) and key else []
 
 
-def proxmox_api(device: dict, secrets: dict, verify: bool, timeout: float):
+def proxmox_api(device: dict, secrets: dict, tls: Pinning, timeout: float):
     """A proxmoxer client for the device: API token (user@realm!tokenid=secret) if stored, else
-    username/password (a ticket). Also used by the pvesh console."""
+    username/password (a ticket). Also used by the pvesh console. Returns (api, ssl context): make calls
+    `with using(ctx)`, so that a ticket renewal is pinned too."""
     from proxmoxer import ProxmoxAPI
+    from proxmoxer.backends import https as proxmoxer_https
 
     parts = urlsplit(device["base_url"])
-    kwargs = dict(host=parts.hostname, port=parts.port or 8006, verify_ssl=verify, timeout=int(timeout))
+    ctx = tls.url_context(device, device["base_url"], 8006)
+    patch_module(proxmoxer_https)  # its password login calls requests.post itself
+    kwargs = dict(host=parts.hostname, port=parts.port or 8006, verify_ssl=tls.verify_tls, timeout=int(timeout))
     token = secrets.get("api_token")
     if token:
         match = re.fullmatch(r"([^!]+)!([^=]+)=(.+)", token)
@@ -256,15 +263,18 @@ def proxmox_api(device: dict, secrets: dict, verify: bool, timeout: float):
     else:
         _need(device, secrets, "username", "password")
         kwargs.update(user=device["username"], password=secrets["password"])
-    return ProxmoxAPI(**kwargs)
+    with using(ctx):
+        api = ProxmoxAPI(**kwargs)
+    tls.pin_session(api._store["session"], ctx)
+    return api, ctx
 
 
 class ProxmoxClient:
     """proxmoxer: API token (user@realm!tokenid=secret) or username/password ticket."""
 
-    def __init__(self, device: dict, secrets: dict, verify: bool, timeout: float, max_bytes: int, **_):
+    def __init__(self, device: dict, secrets: dict, tls: Pinning, timeout: float, max_bytes: int, **_):
         self.device, self.max_bytes = device, max_bytes
-        self.api = proxmox_api(device, secrets, verify, timeout)
+        self.api, self.ctx = proxmox_api(device, secrets, tls, timeout)
 
     def get(self, method: str, url: httpx.URL, params: dict, timeout: float) -> dict:
         from proxmoxer.core import ResourceException
@@ -272,7 +282,8 @@ class ProxmoxClient:
         path, query = _split(url, self.device["base_url"], params)
         path = re.sub(r"^/api2/json", "", path)  # accept documented PVE paths with or without prefix
         try:
-            data = self.api.get(path, **query)
+            with using(self.ctx):
+                data = self.api.get(path, **query)
             return _response(200, {"content-type": "application/json"}, json.dumps({"data": data}), self.max_bytes)
         except ResourceException as exc:
             body = json.dumps({"errors": exc.errors, "message": exc.status_message, "content": exc.content})
@@ -290,23 +301,27 @@ class AosCxClient:
 
     DEFAULT_API = "10.09"
 
-    def __init__(self, device: dict, secrets: dict, verify: bool, timeout: float, max_bytes: int, **_):
-        from pyaoscx.session import Session
+    def __init__(self, device: dict, secrets: dict, tls: Pinning, timeout: float, max_bytes: int, **_):
+        from pyaoscx import session as aoscx_session
 
         _need(device, secrets, "username", "password")
         parts = urlsplit(device["base_url"])
         match = re.search(r"/rest/v(\d+\.\d+)", parts.path)
         self.device, self.secrets, self.max_bytes = device, secrets, max_bytes
         self.prefix = match[0] if match else ""
-        self.session = Session(parts.netloc, match[1] if match else self.DEFAULT_API)
-        self.session.open(device["username"], secrets["password"])
+        self.ctx = tls.url_context(device, device["base_url"])
+        patch_module(aoscx_session)  # its login creates its own requests session
+        self.session = aoscx_session.Session(parts.netloc, match[1] if match else self.DEFAULT_API)
+        with using(self.ctx):
+            self.session.open(device["username"], secrets["password"])
 
     def get(self, method: str, url: httpx.URL, params: dict, timeout: float) -> dict:
         path, query = _split(url, self.device["base_url"], params)
         path = re.sub(r"^/?(rest/v\d+\.\d+/)?", "", path)  # pyaoscx adds /rest/vX.Y/ itself
         r = self.session.request("GET", path, params=query or None)
         if r.status_code == 401:
-            self.session.open(self.device["username"], self.secrets["password"])
+            with using(self.ctx):
+                self.session.open(self.device["username"], self.secrets["password"])
             r = self.session.request("GET", path, params=query or None)
         return _response(r.status_code, r.headers, r.text, self.max_bytes) | {
             "_json": "json" in r.headers.get("content-type", "")}
@@ -321,16 +336,16 @@ class AosCxClient:
         return list(self.session.s.cookies.values())
 
 
-def redfish_client(device: dict, secrets: dict, verify: bool, timeout: float, max_bytes: int, **kw):
+def redfish_client(device: dict, secrets: dict, tls: Pinning, timeout: float, max_bytes: int, **kw):
     """HPE's library with a Redfish session where the BMC offers one (iLO, iDRAC, most BMCs). A BMC whose
     service root lists no SessionService (some small BMCs, emulators) gets plain HTTP Basic auth: the
     library needs that link even for its own Basic login."""
     try:
-        return RedfishClient(device, secrets, verify, timeout, max_bytes)
+        return RedfishClient(device, secrets, tls, timeout, max_bytes)
     except Exception as exc:  # noqa: BLE001
         if "login url" not in str(exc).lower():
             raise
-    return HttpxClient(device, secrets, verify, timeout, max_bytes, transport=kw.get("transport"))
+    return HttpxClient(device, secrets, tls, timeout, max_bytes, transport=kw.get("transport"))
 
 
 ADAPTERS: dict[str, Callable] = {
@@ -348,10 +363,10 @@ PROBE_PATHS = {
 # --- gateway --------------------------------------------------------------------------------
 
 class HttpGateway:
-    def __init__(self, max_output_bytes: int, verify_tls: bool = False,
+    def __init__(self, max_output_bytes: int, tls: Pinning | None = None,
                  transport: httpx.BaseTransport | None = None):
         self.max_bytes = max_output_bytes
-        self.verify = verify_tls
+        self.tls = tls or Pinning(False)
         self.transport = transport  # injectable for tests (httpx-based clients only)
         self._clients: dict[str, tuple[str | None, object]] = {}
         self._locks: dict[str, threading.Lock] = {}
@@ -367,7 +382,7 @@ class HttpGateway:
                 cached = None
             if cached is None:
                 cls = ADAPTERS[DEVICE_TYPES[device["device_type"]].api_adapter]
-                client = cls(device, secrets, verify=self.verify, timeout=timeout, max_bytes=self.max_bytes,
+                client = cls(device, secrets, tls=self.tls, timeout=timeout, max_bytes=self.max_bytes,
                              transport=self.transport)
                 cached = (device.get("updated_at"), client)
                 self._clients[device["id"]] = cached
@@ -411,6 +426,10 @@ class HttpGateway:
 
 
 def classify_http_error(exc: Exception) -> str:
+    from .tls import is_mismatch
+
+    if is_mismatch(exc):
+        return "certificate_mismatch"
     if isinstance(exc, ApiAuthError):
         return "auth_failed"
     name = type(exc).__name__

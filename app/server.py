@@ -32,6 +32,7 @@ from .devices import (COMMON_PLATFORMS, DEVICE_TYPES, PROTOCOL_LABELS, SECRET_FI
                       StreamMasker, scrub_output as redact_output, validate_device)
 from .govc import GovcSessions
 from .pvesh import PveshSessions
+from .tls import Pinning, is_mismatch, parse_pins
 from .http_api import HttpGateway, RequestRejected, classify_http_error
 from .ssh import HumanInControl, SessionPool, SSHExecutor, tidy
 from .vault import AgentToken, BadPassphrase, NotInitialized, RateLimited, Vault
@@ -115,6 +116,15 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
                  detail=host_key_fingerprint(key_line))
 
     ssh = SSHExecutor(settings.data_dir, settings.max_output_bytes, pool, pin_host_key)
+
+    def pin_tls(device_id: str, endpoint: str, fingerprint: str) -> str:
+        pinned, new = db.set_tls_pin(device_id, endpoint, fingerprint)
+        if new:
+            db.audit(actor="gateway", action="tls.certificate.pinned", device_id=device_id, success=True,
+                     detail=f"{endpoint} SHA256 {fingerprint}")
+        return pinned
+
+    tls = Pinning(settings.verify_tls, store=pin_tls)
     def console_audit(actor, device_id, tool, args, result, refusal, secrets) -> None:
         error = ("refused" if refusal else None if result is None else result.error if result.error
                  else "timeout" if result.timed_out
@@ -124,12 +134,12 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
 
     limits = dict(max_bytes=settings.max_output_bytes, max_timeout=settings.max_timeout, audit=console_audit)
     consoles = {  # command consoles (see console.py), by protocol
-        "govc": GovcSessions(pool, binary=settings.govc_path, verify_tls=settings.verify_tls, **limits),
+        "govc": GovcSessions(pool, binary=settings.govc_path, tls=tls, **limits),
         "pvesh": PveshSessions(pool, connect=lambda d, s: ssh._paramiko_connect(d, s, 30),
-                               verify_tls=settings.verify_tls, **limits),
+                               tls=tls, **limits),
     }
-    http = HttpGateway(settings.max_output_bytes, verify_tls=settings.verify_tls, transport=http_transport)
-    vsphere = VSphereGateway(settings.max_output_bytes, verify_tls=settings.verify_tls)
+    http = HttpGateway(settings.max_output_bytes, tls=tls, transport=http_transport)
+    vsphere = VSphereGateway(settings.max_output_bytes, tls=tls)
     for cb in (pool.close_all, http.close_all, vsphere.close_all):
         vault.on_lock(cb)
 
@@ -252,8 +262,7 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
             result = ssh.execute(device, secrets, body.command, timeout, owner=token.id,
                                  shell=body.shell, expect=body.expect, reset=body.reset)
         else:
-            result = windows.execute(device, secrets, body.command, timeout, settings.max_output_bytes,
-                                     settings.verify_tls)
+            result = windows.execute(device, secrets, body.command, timeout, settings.max_output_bytes, tls)
         parsed = parse_error = None
         if body.parse:
             if protocol != "ssh" or not result.success:
@@ -362,7 +371,8 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
             result = {"count": 0, "objects": [], "truncated": False}
             msg = getattr(exc, "msg", None) or str(exc)
             error, success = redact(f"{type(exc).__name__}: {msg}", secrets), False
-            error_type = "auth_failed" if "InvalidLogin" in type(exc).__name__ else "error"
+            error_type = ("certificate_mismatch" if is_mismatch(exc)
+                          else "auth_failed" if "InvalidLogin" in type(exc).__name__ else "error")
         ms = int((time.monotonic() - start) * 1000)
         db.audit(actor=token.actor, action="vsphere.query", device_id=device_id, detail=detail,
                  success=success, duration_ms=ms, error=error_type)
@@ -534,7 +544,7 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
             try:
                 if proto in ("ssh", "winrm"):
                     r = (ssh.test(device, secrets) if proto == "ssh"
-                         else windows.test(device, secrets, verify=settings.verify_tls))
+                         else windows.test(device, secrets, tls=tls))
                     ok, msg = r.success, r.output or r.error
                 elif proto == "https":
                     ok, msg = http.test(device, secrets)
@@ -545,6 +555,9 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
             except Exception as exc:  # noqa: BLE001
                 ok, msg = False, redact(f"{type(exc).__name__}: {getattr(exc, 'msg', None) or exc}", secrets)
             results.append((PROTOCOL_LABELS[proto], ok, msg))
+        pins = parse_pins((db.get_device(device_id) or {}).get("tls_pins"))
+        for endpoint, fingerprint in sorted(pins.items()):  # so a new pin can be compared with the device's own
+            results.append((f"TLS certificate {endpoint}", True, f"pinned, SHA-256 {fingerprint}"))
         db.audit(actor="admin", action="device.test", device_id=device_id, success=all(r[1] for r in results))
         return page(request, "partials/test_result.html", results=results)
 

@@ -311,6 +311,10 @@ def _load_pkey(secrets: dict) -> paramiko.PKey | None:
 
 
 def _classify(exc: Exception) -> str:
+    from .tls import is_mismatch
+
+    if is_mismatch(exc):
+        return "certificate_mismatch"
     if isinstance(exc, paramiko.BadHostKeyException):
         return "host_key_mismatch"
     if isinstance(exc, paramiko.AuthenticationException) or "Authentication" in type(exc).__name__:

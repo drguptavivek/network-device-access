@@ -262,13 +262,15 @@ capped at about 1 MiB (`truncated: true` means the output was cut).
 | 200 + `success: false` | The device was reached but the operation failed; see `error_type` and `error` |
 
 `error_type` values: `auth_failed`, `timeout`, `connection_error`, `host_key_mismatch` (device SSH key
-changed, so an administrator must re-pin it), `nonzero_exit`, `powershell_error`, `cli_error` (a network
+changed, so an administrator must re-pin it), `certificate_mismatch` (the device's HTTPS certificate is
+not the one the gateway pinned: possibly an impostor, or a replaced certificate that an administrator must
+accept), `nonzero_exit`, `powershell_error`, `cli_error` (a network
 device rejected the command, e.g. `% Invalid input detected`; `output` has the device's message),
 `refused` (a govc/pvesh command, path or flag the gateway doesn't allow; `error` says why), `unavailable`
 (govc is not installed on the gateway), `human_in_control` (the
 user has taken over the session in the browser: wait and retry), `terminal_attached` (your own `cgw term`
 holds the session: detach it first), `error`.
-Report `auth_failed` and `host_key_mismatch` to the user instead of retrying.
+Report `auth_failed`, `host_key_mismatch` and `certificate_mismatch` to the user instead of retrying.
 
 ## Examples
 

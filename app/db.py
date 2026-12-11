@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS devices (
     username TEXT,
     base_url TEXT,
     host_key TEXT,
+    tls_pins TEXT,
     notes TEXT,
     enabled INTEGER NOT NULL DEFAULT 1,
     use_enable INTEGER NOT NULL DEFAULT 0,
@@ -60,7 +61,7 @@ CREATE INDEX IF NOT EXISTS transcripts_owner ON session_transcripts(owner, devic
 
 DEVICE_FIELDS = (
     "id", "name", "host", "device_type", "protocols", "port", "winrm_port", "platform", "username",
-    "base_url", "host_key", "notes", "enabled", "use_enable", "allow_changes",
+    "base_url", "host_key", "tls_pins", "notes", "enabled", "use_enable", "allow_changes",
 )
 
 
@@ -128,6 +129,20 @@ class Database:
         with self._cursor() as c:
             # updated_at is deliberately unchanged: pinning a key must not invalidate open sessions
             c.execute("UPDATE devices SET host_key=? WHERE id=?", (host_key, device_id))
+
+    def set_tls_pin(self, device_id: str, endpoint: str, fingerprint: str) -> tuple[str, bool]:
+        """Pin `fingerprint` for the device's `endpoint` unless one is already pinned. Returns the pinned
+        fingerprint and whether it is new. updated_at is unchanged, as for SSH host keys."""
+        from .tls import format_pins, parse_pins
+
+        with self._cursor() as c:  # holds the connection lock: read and write together
+            row = c.execute("SELECT tls_pins FROM devices WHERE id=?", (device_id,)).fetchone()
+            pins = parse_pins(row["tls_pins"] if row else None)
+            if endpoint in pins:
+                return pins[endpoint], False
+            pins[endpoint] = fingerprint
+            c.execute("UPDATE devices SET tls_pins=? WHERE id=?", (format_pins(pins), device_id))
+            return fingerprint, True
 
     def delete_device(self, device_id: str) -> None:
         with self._cursor() as c:

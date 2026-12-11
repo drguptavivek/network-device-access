@@ -22,10 +22,14 @@ elif cmd == "events" and "-sleep" in args:
     print("waiting", flush=True); time.sleep(30)
 elif cmd == "tasks":
     print("no tasks"); sys.exit(3)
+elif cmd == "datacenter.info":  # the certificate changed after the console was opened
+    print('govc: Post "https://vc.lab/sdk": host "vc.lab:443" thumbprint does not match "AB:AB"'); sys.exit(1)
 else:
     print(json.dumps({{"args": args, "url": os.environ.get("GOVC_URL"), "user": os.environ.get("GOVC_USERNAME"),
                       "has_password": bool(os.environ.get("GOVC_PASSWORD")),
                       "insecure": os.environ.get("GOVC_INSECURE"), "home": os.environ.get("GOVMOMI_HOME"),
+                      "known_hosts": open(os.environ["GOVC_TLS_KNOWN_HOSTS"]).read()
+                                     if os.environ.get("GOVC_TLS_KNOWN_HOSTS") else None,
                       "cwd": os.getcwd()}}))
 '''
 
@@ -38,8 +42,15 @@ def fake_govc(tmp_path):
     return str(path)
 
 
+PIN = ":".join(["AB"] * 32)
+
+
 @pytest.fixture
-def gw(tmp_path, fake_govc):
+def gw(tmp_path, fake_govc, monkeypatch):
+    from app.tls import Pinning
+
+    # no vCenter to connect to: the certificate check before govc runs "learns" this fingerprint
+    monkeypatch.setattr(Pinning, "pin_now", lambda self, device, ep, timeout=15: self.store(device["id"], ep, PIN))
     with TestClient(create_app(make_settings(tmp_path, govc_path=fake_govc))) as c:
         r = c.post("/setup", data={"passphrase": PASSPHRASE, "confirm": PASSPHRASE})
         assert r.status_code == 200
@@ -99,7 +110,11 @@ def test_govc_runs_with_credentials_only_in_its_environment(gw):
     seen = json.loads(body["output"])
     assert seen["args"] == ["vm.info", "-json", "my vm", "$HOME:x"]  # no shell: quotes, $ and : arrive as typed
     assert seen["url"] == "https://vc.lab" and seen["user"] == "ro@vsphere.local" and seen["has_password"]
-    assert seen["insecure"] == "true" and seen["home"] == seen["cwd"] and "govc-" in seen["home"]
+    assert seen["home"] == seen["cwd"] and "govc-" in seen["home"]
+    # the certificate is pinned: govc verifies, and accepts only the pinned certificate
+    assert seen["insecure"] == "false" and seen["known_hosts"] == f"vc.lab:443 {PIN}\n"
+    assert run(gw, token, "datacenter.info")["error_type"] == "certificate_mismatch"
+    assert f"vc.lab:443 {PIN}" in gw.get("/admin/devices/vc01/edit").text
     assert "VcPass-123!" not in json.dumps(body)
     assert run(gw, token, "about")["session_reused"] is True
     detail = gw.get("/api/devices/vc01", headers=bearer(token)).json()

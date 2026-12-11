@@ -225,10 +225,13 @@ unticked.
 * **Base URL**: defaults to `https://<host>`. Typical overrides:
   * Proxmox: `https://pve01:8006`
   * Aruba CX REST version: `https://sw01/rest/v10.09` (default is v10.09, the newest pyaoscx supports)
+* **Pinned TLS certificates**: filled in automatically on first connection; see
+  [TLS certificates](#tls-certificates).
 * **Credentials**: username plus password, SSH private key (with optional passphrase), API token or enable
   password, as each device needs. Proxmox API tokens use the form `user@realm!tokenid=secret`. Blank fields
   keep the stored value; use *clear* to remove one.
-* **Test** connects with every enabled method and reports the result.
+* **Test** connects with every enabled method and reports the result, plus the fingerprint of each pinned
+  TLS certificate.
 
 Use **read-only accounts** on the devices. That is the main safeguard. The gateway adds a second layer:
 
@@ -236,6 +239,34 @@ Use **read-only accounts** on the devices. That is the main safeguard. The gatew
 * The vSphere endpoint can only read properties.
 * Commands must be a single line.
 * Netmiko never enters configuration mode.
+
+## TLS certificates
+
+Management interfaces (Proxmox, iLO, iDRAC, vCenter, ESXi, AOS-CX, …) mostly have self-signed certificates,
+which no CA can vouch for. The gateway therefore **pins** them, as SSH does with host keys:
+
+* The first connection to a device's HTTPS endpoint (`host:port`) records the SHA-256 fingerprint of its
+  certificate (audit entry `tls.certificate.pinned`).
+* Every later connection must present the same certificate. If it doesn't, the connection is closed
+  during the TLS handshake, before any password, token or request is sent, and the agent gets
+  `error_type: "certificate_mismatch"`.
+
+This covers every HTTPS path the gateway uses: `/request` (httpx, HPE's Redfish library, proxmoxer
+including its password login, pyaoscx), vSphere queries (pyVmomi), WinRM on port 5986, the pvesh API
+console and govc (which checks the pin itself via `GOVC_TLS_KNOWN_HOSTS`). Nothing has to be installed or
+changed on the devices.
+
+**Check a new pin.** Pinning trusts whatever answers first, so after registering a device, press **Test**:
+the result lists each pinned certificate's fingerprint. Compare it with the one the device shows (e.g.
+Proxmox: *System → Certificates*; iLO: *Security → SSL Certificate*; or
+`openssl s_client -connect HOST:PORT </dev/null | openssl x509 -noout -fingerprint -sha256`). You can also
+paste the fingerprint into the device's **Pinned TLS certificates** field before the first connection.
+
+**A certificate was replaced** (renewed, device rebuilt): open the device's settings, delete its line from
+**Pinned TLS certificates** (or clear the field) and save; the next connection pins the new certificate.
+
+`GATEWAY_VERIFY_TLS=true` switches pinning off and requires certificates that the system's CAs trust and
+that match the device's name, for sites where every management interface has a CA-issued certificate.
 
 ## Security model
 
@@ -254,7 +285,7 @@ Use **read-only accounts** on the devices. That is the main safeguard. The gatew
 | govc | Credentials only in govc's environment; arguments without a shell; read-only unless the device allows changes; commands and flags that reveal credentials or touch the gateway's files are always refused |
 | Destination control | Agents name a registered device, never a host. HTTPS paths cannot leave the registered base URL; redirects are not followed. |
 | SSH host keys | Pinned on first use; a changed key is refused with `host_key_mismatch` |
-| TLS to devices | Not verified by default (self-signed management certs). Set `GATEWAY_VERIFY_TLS=true` to require valid certificates. |
+| TLS to devices | Certificates pinned on first use (see [TLS certificates](#tls-certificates)); a changed certificate is refused with `certificate_mismatch` before anything is sent. With `GATEWAY_VERIFY_TLS=true`, certificates are verified against the system CAs instead. |
 
 The gateway serves plain HTTP on `127.0.0.1` only. Do not bind it to another interface.
 
@@ -266,7 +297,8 @@ could read the process memory or tamper with the database.
 Besides the unit tests (with mocked devices), the gateway has been run end to end against:
 
 * a real OpenSSH server (Linux): exec and persistent shell sessions, the browser terminal and `cgw term`;
-* VMware **vcsim** as vCenter and as ESXi (vSphere API);
+* VMware **vcsim** as vCenter and as ESXi (vSphere API), including TLS pinning: vSphere queries, govc and
+  HTTPS requests pin vcsim's certificate and are all refused once vcsim presents another one;
 * **FakeNOS** Cisco IOS and Arista EOS (SSH CLI, `enable`, Genie parsing);
 * OpenStack **sushy-tools** as a Redfish BMC;
 * pvesh over real SSH with `sudo -n` and a read-only sudoers rule, using a stand-in `pvesh` that reports what it
@@ -278,7 +310,9 @@ Besides the unit tests (with mocked devices), the gateway has been run end to en
 gateway (or a home lab setup) without real hardware, and a test of awkward commands: quotes, `$`, `:`,
 `!`, backslashes, unicode, prompt-like output, 400-character lines, unclosed quotes and programs waiting
 for input. Proxmox, Hyper-V/Windows, Aruba AOS-CX, Dell Unity and NetBox have no emulator there; they are
-covered by unit tests against the vendor libraries' interfaces only (pvesh: as above).
+covered by unit tests against the vendor libraries' interfaces only (pvesh: as above). The certificate
+pinning tests (`tests/test_tls.py`) run real local HTTPS servers whose certificate can be swapped, and
+check, among others, that proxmoxer's and pyaoscx's own logins never send the password to the impostor.
 
 ## Development
 

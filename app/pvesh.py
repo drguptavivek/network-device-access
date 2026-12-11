@@ -217,11 +217,11 @@ class ApiRunner:
 
     METHODS = {"get": "GET", "ls": "GET", "set": "PUT", "create": "POST", "delete": "DELETE"}
 
-    def __init__(self, device: dict, secrets: dict, verify: bool, max_bytes: int):
+    def __init__(self, device: dict, secrets: dict, tls, max_bytes: int):
         from .http_api import proxmox_api
 
         self.max_bytes = max_bytes
-        self.api = proxmox_api(device, {"api_token": secrets.get("api_token")}, verify, 60)
+        self.api, self.ctx = proxmox_api(device, {"api_token": secrets.get("api_token")}, tls, 60)
         self._cancelled = False
 
     def run(self, args: list[str], timeout: float, on_output: Callable[[bytes], None] | None = None) -> RunResult:
@@ -240,12 +240,15 @@ class ApiRunner:
         box: dict = {}
 
         def work():
+            from .tls import using
+
             try:
-                method, resource = self.METHODS[verb], self.api(path.strip("/") or None)
-                if method in ("GET", "DELETE"):
-                    box["data"] = resource._request(method, params=params)
-                else:
-                    box["data"] = resource._request(method, data=params)
+                with using(self.ctx):  # in this worker thread: proxmoxer's own requests are pinned too
+                    method, resource = self.METHODS[verb], self.api(path.strip("/") or None)
+                    if method in ("GET", "DELETE"):
+                        box["data"] = resource._request(method, params=params)
+                    else:
+                        box["data"] = resource._request(method, data=params)
             except BaseException as exc:  # noqa: BLE001  (re-raised or reported below)
                 box["error"] = exc
 
@@ -303,10 +306,10 @@ class PveshSessions(ConsoleSessions):
     tool = "pvesh"
     HELP = HELP
 
-    def __init__(self, pool, *, connect: Callable[[dict, dict], object], verify_tls: bool, max_bytes: int,
+    def __init__(self, pool, *, connect: Callable[[dict, dict], object], tls, max_bytes: int,
                  max_timeout: int, audit: Callable[..., None]):
         super().__init__(pool, max_bytes=max_bytes, max_timeout=max_timeout, audit=audit)
-        self.connect, self.verify_tls = connect, verify_tls
+        self.connect, self.tls = connect, tls
 
     @staticmethod
     def uses_api(device: dict, secrets: dict) -> bool:
@@ -314,7 +317,7 @@ class PveshSessions(ConsoleSessions):
 
     def make_runner(self, device: dict, secrets: dict) -> ApiRunner | SshRunner:
         if self.uses_api(device, secrets):
-            return ApiRunner(device, secrets, self.verify_tls, self.max_bytes)
+            return ApiRunner(device, secrets, self.tls, self.max_bytes)
         return SshRunner(device, secrets, self.connect, self.max_bytes)
 
     def check(self, args: list[str], allow_changes: bool) -> str:

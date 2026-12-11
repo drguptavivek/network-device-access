@@ -44,10 +44,14 @@
   </fieldset>
 
   <fieldset>
-    <legend>HTTPS API / vSphere SDK / govc</legend>
+    <legend>HTTPS API / vSphere SDK / govc / pvesh API</legend>
     <label>Base URL <input name="base_url" value="{{ device.base_url or '' }}" placeholder="https://host (default)"></label>
     <small>Aruba CX: append the REST version if needed, e.g. https://sw01/rest/v10.09.
            Proxmox: https://pve01:8006.</small>
+    <label>Pinned TLS certificates
+      <textarea name="tls_pins" rows="2" spellcheck="false" placeholder="blank = pin automatically on first connection">{{ device.tls_pins or '' }}</textarea></label>
+    <small>One <code>host:port SHA-256-fingerprint</code> per line (also WinRM on 5986). Compare a new pin with the
+           certificate shown in the device's web UI. Clear a line to accept a new certificate after it was replaced.</small>
     <label class="inline"><input type="checkbox" name="allow_changes" {% if device.allow_changes %}checked{% endif %}>
       govc / pvesh: allow changes (power, snapshots, clone, config, …) — off by default</label>
     <small>Off: agents can run read-only govc and pvesh commands only (govc <code>*.info</code>, <code>ls</code>, …;

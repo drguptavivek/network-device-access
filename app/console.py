@@ -214,6 +214,7 @@ class ConsoleSessions:
 
     tool = "console"
     HELP = ""
+    CERT_MISMATCH: str | None = None  # the tool's own message when a pinned certificate doesn't match
 
     def __init__(self, pool, *, max_bytes: int, max_timeout: int, audit: Callable[..., None]):
         self.pool, self.max_bytes, self.max_timeout, self.audit = pool, max_bytes, max_timeout, audit
@@ -293,6 +294,10 @@ class ConsoleSessions:
             if result.timed_out:
                 res = ExecResult(False, output, f"No result within {timeout}s, so {tool} was stopped "
                                  "(the console is kept).", "timeout", truncated=result.truncated)
+            elif result.exit_code and self.CERT_MISMATCH and self.CERT_MISMATCH in output:
+                res = ExecResult(False, output, f"{tool}: the device's TLS certificate is not the pinned one; an "
+                                 "administrator can clear the pinned certificate in the device's settings",
+                                 "certificate_mismatch", exit_code=result.exit_code, truncated=result.truncated)
             elif result.exit_code:
                 res = ExecResult(False, output, f"{tool} exited with status {result.exit_code}", "nonzero_exit",
                                  exit_code=result.exit_code, truncated=result.truncated)
