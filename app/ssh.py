@@ -56,16 +56,27 @@ class Transcript(io.BufferedIOBase):
         self.limit = limit
         self._buf = bytearray()
         self.trimmed = False
+        self.total = 0  # bytes ever written: a position for live viewers to follow
+        self._lock = threading.Lock()
 
     def writable(self) -> bool:
         return True
 
     def write(self, data) -> int:
-        self._buf += data if isinstance(data, (bytes, bytearray)) else str(data).encode()
-        if len(self._buf) > self.limit:
-            del self._buf[: len(self._buf) - self.limit]
-            self.trimmed = True
+        chunk = bytes(data) if isinstance(data, (bytes, bytearray)) else str(data).encode()
+        with self._lock:
+            self._buf += chunk
+            self.total += len(chunk)
+            if len(self._buf) > self.limit:
+                del self._buf[: len(self._buf) - self.limit]
+                self.trimmed = True
         return len(data)
+
+    def read_from(self, position: int) -> tuple[bytes, int]:
+        """Bytes written since `position` (a previous `total`), and the new position."""
+        with self._lock:
+            start = max(0, len(self._buf) - (self.total - position))
+            return bytes(self._buf[start:]), self.total
 
     def raw_text(self) -> str:
         """Exactly what was recorded (kept as evidence)."""
@@ -77,6 +88,7 @@ class Transcript(io.BufferedIOBase):
         return tidy(self.raw_text())
 
 
+_ANSI = re.compile(r"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|[()][0-9A-B]|[=>78])")
 _PROMPT_ONLY = re.compile(r"^\S.{0,62}[$#>%]\s?$")
 
 
@@ -84,6 +96,7 @@ def tidy(text: str) -> str:
     """Remove artefacts of automation that a person at the terminal would not see: Netmiko's
     keep-alive NUL (shown as ^@), the blank line it leaves after each prompt, and the bare
     prompts produced when it presses Enter to detect the prompt."""
+    text = _ANSI.sub("", text).replace("\x07", "")  # colours and cursor control from full-screen use
     lines = text.replace("\r\n", "\n").replace("\r", "").replace("\x00", "").replace("^@", "").split("\n")
     prompts = {ln.rstrip() for ln in lines if _PROMPT_ONLY.match(ln)}
     starts_with_prompt = lambda ln: any(ln.startswith(p) for p in prompts)  # noqa: E731
@@ -118,12 +131,20 @@ class _Session:
     at_custom_prompt: bool = False  # last command stopped at an `expect` prompt awaiting an answer
     sid: str = field(default_factory=lambda: _secrets.token_hex(6))  # handle for the admin console
     human_secrets: list[str] = field(default_factory=list)  # hidden input typed by the administrator
+    human_control: bool = False  # an administrator took over in the browser terminal; agents must wait
+    agent_attached: bool = False  # the owning agent's own terminal (cgw term) is attached
+    takeover_requested: bool = False  # an administrator clicked Take over: an attached agent must let go
+
 
     def close(self) -> None:
         try:
             (getattr(self.conn, "disconnect", None) or self.conn.close)()
         except Exception:  # noqa: BLE001
             pass
+
+
+class HumanInControl(Exception):
+    pass
 
 
 class SessionPool:
@@ -154,7 +175,12 @@ class SessionPool:
         if evicted is not None:
             self._close(*evicted)
         if session is not None:
+            if session.human_control:
+                raise HumanInControl()
             session.lock.acquire()
+            if session.human_control:  # taken over while we waited
+                session.lock.release()
+                raise HumanInControl()
             if alive(session.conn):
                 session.last_used = time.monotonic()
                 return session, True
@@ -283,6 +309,11 @@ def _classify(exc: Exception) -> str:
     return "error"
 
 
+def _human_in_control(mode: str) -> ExecResult:
+    return ExecResult(False, "", "An administrator has taken control of this session in the browser terminal; "
+                      "wait and retry, or ask the user to hand it back", "human_in_control", mode=mode)
+
+
 def _paramiko_alive(client) -> bool:
     transport = client.get_transport()
     return bool(transport and transport.is_active())
@@ -316,6 +347,12 @@ class SSHExecutor:
         else:
             mode, driver = "exec", None
         key = (owner, device["id"], mode)
+        current = dict(self.pool.all()).get(key)
+        if current is not None and current.human_control:
+            return _human_in_control(mode)
+        if current is not None and current.agent_attached:
+            return ExecResult(False, "", "Your terminal (cgw term) is attached to this session; detach it first, "
+                              "or use the terminal", "terminal_attached", mode=mode)
         if reset:
             self.pool.drop(key)
         if mode == "exec":
@@ -326,6 +363,8 @@ class SSHExecutor:
             alive = _netmiko_alive
         try:
             session, reused = self.pool.acquire(key, device, connect, alive, mode)
+        except HumanInControl:
+            return _human_in_control(mode)
         except Exception as exc:  # noqa: BLE001 - connection/login failure
             return ExecResult(False, "", scrub_output(f"{type(exc).__name__}: {exc}", secrets), _classify(exc),
                               mode=mode)
@@ -347,6 +386,25 @@ class SSHExecutor:
         result.output = scrub_output(result.output, secrets)
         result.mode, result.session_reused = mode, reused
         return result
+
+    def terminal_session(self, device: dict, secrets: dict, owner: str = "admin") -> _Session:
+        """Open (or reuse) an interactive session for a terminal: the network CLI, or a shell on servers.
+        For an agent it is the same session `/execute` uses (with `shell: true` on servers).
+        Raises HumanInControl if an administrator holds it."""
+        mode, driver = ("cli", device["platform"]) if device.get("platform") else (
+            "shell", SHELL_DRIVER.get(device["device_type"], "generic"))
+        fixed_prompt = owner != "admin"  # agents keep the fixed prompt /execute relies on
+        current = dict(self.pool.all()).get((owner, device["id"], mode))
+        if current is not None and current.human_control:
+            raise HumanInControl()
+        if current is not None and (current.agent_attached or current.lock.locked()):
+            return current  # in use right now; the caller only needs it (and waits for its lock itself)
+        session, _ = self.pool.acquire(
+            (owner, device["id"], mode), device,
+            lambda t: self._netmiko_connect(device, secrets, 30, driver, t, fixed_prompt=fixed_prompt),
+            _netmiko_alive, mode)
+        self.pool.release(session)
+        return session
 
     def test(self, device: dict, secrets: dict, timeout: int = 15) -> ExecResult:
         """Connect and authenticate without running a command (no pooling)."""
@@ -437,7 +495,7 @@ class SSHExecutor:
 
     # --- netmiko: persistent CLI / shell sessions ------------------------------------------------
     def _netmiko_connect(self, device: dict, secrets: dict, timeout: int, driver: str,
-                         transcript: Transcript | None = None):
+                         transcript: Transcript | None = None, fixed_prompt: bool = True):
         from netmiko import ConnectHandler  # imported lazily: slow import
 
         kwargs = dict(
@@ -463,7 +521,7 @@ class SSHExecutor:
                 os.unlink(known_hosts)
         if device.get("use_enable") and secrets.get("enable_password"):
             conn.enable()
-        if driver == "linux":
+        if driver == "linux" and fixed_prompt:
             # A fixed prompt, so `cd` (which changes the default bash prompt) cannot confuse prompt detection.
             conn.send_command_timing(f"export PS1='{SHELL_PROMPT}' PROMPT_COMMAND=''", strip_prompt=False)
             conn.set_base_prompt()

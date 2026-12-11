@@ -225,6 +225,39 @@ def redact(text: str | None, secrets: dict | None = None) -> str | None:
     return _SECRET_PATTERN.sub(lambda m: f"{m.group(1)}{m.group(2)}********", text)
 
 
+class StreamMasker:
+    """Masks stored credentials in a byte stream, including a value split across reads: a trailing
+    fragment that could be the start of a credential is held back until the next chunk (or `flush()`
+    at the end of the stream). Everything else, prompts included, passes through at once."""
+
+    def __init__(self, secrets: dict):
+        self.values = sorted({v.encode() for v in secrets.values() if isinstance(v, str) and len(v) >= 4},
+                             key=len, reverse=True)
+        self.buf = b""
+
+    def _mask(self, data: bytes) -> bytes:
+        for value in self.values:
+            data = data.replace(value, b"********")
+        return data
+
+    def _held(self, data: bytes) -> int:
+        longest = max((len(v) for v in self.values), default=1) - 1
+        for k in range(min(len(data), longest), 0, -1):
+            if any(v.startswith(data[-k:]) for v in self.values):
+                return k
+        return 0
+
+    def feed(self, data: bytes) -> bytes:
+        data = self._mask(self.buf + data)
+        cut = len(data) - self._held(data)
+        out, self.buf = data[:cut], data[cut:]
+        return out
+
+    def flush(self) -> bytes:
+        out, self.buf = self._mask(self.buf), b""
+        return out
+
+
 def scrub_output(text: str, secrets: dict) -> str:
     """Remove stored credential values from device output (but leave other content intact)."""
     for value in secrets.values():

@@ -7,6 +7,7 @@
     <input type="hidden" name="csrf" value="{{ csrf }}"><button class="small danger">Close session</button>
   </form>
 </div>
+<p><a class="button" href="/admin/sessions/{{ sid }}/terminal">Open in terminal (take control)</a></p>
 <p>Agent <strong>{{ agent }}</strong> <small>({{ key[0] }})</small> · mode {{ key[2] }} · opened {{ s.opened_at[:19].replace('T', ' ') }} UTC</p>
 <div hx-get="/admin/sessions/{{ sid }}/transcript" hx-trigger="every 2s" hx-swap="innerHTML">
   <pre class="terminal" id="term">{{ transcript }}</pre>

@@ -25,6 +25,28 @@ The token expires, and it stops working when the administrator locks or restarts
 `GET /api/status` shows whether the gateway is locked and whether your token is still valid.
 If it is not, stop and ask the user for a new token. Do not try to work around it.
 
+## The `cgw` command-line client
+
+If `cgw` is on your `PATH` (`command -v cgw`), use it instead of raw HTTP. It reads the same two variables.
+
+```bash
+cgw devices                                   # id, type, host, protocols
+cgw device core-sw-01                         # details (JSON)
+cgw exec core-sw-01 'show vlan'               # output on stdout; exit status = the command's
+cgw exec srv-01 'cd /var/log && ls' --shell   # persistent shell (servers)
+cgw exec core-sw-01 'show vlan' --json        # the full /execute response
+cgw request ilo-db01 /redfish/v1/Systems/1    # HTTPS API (JSON body on stdout)
+cgw vsphere vc01 HostSystem name summary.hardware
+cgw session core-sw-01                        # your session as a terminal shows it
+cgw term srv-01 --send 'top -bn1 | head -20'  # real terminal: type a line, print output until quiet
+cgw term srv-01 --send $'\x03' --no-enter     # press Ctrl-C
+cgw link srv-01                               # a link for the user to open the session in the browser
+```
+
+`cgw term` without `--send` is an interactive terminal (Ctrl-] detaches). Use it only when you have a
+real TTY. `--idle N` (default 2) is how long the device must be quiet before `--send` returns; raise it
+for slow commands. `--history` also prints the session so far.
+
 ## Endpoints
 
 | Method | Path | Purpose |
@@ -34,6 +56,8 @@ If it is not, stop and ask the user for a new token. Do not try to work around i
 | GET  | `/api/devices/{id}` | Details: `platform`, `base_url`, `username`, `ssh_port`, `winrm_port`, `notes` |
 | POST | `/api/devices/{id}/execute` | One shell command over SSH, or a PowerShell script over WinRM |
 | GET  | `/api/devices/{id}/session` | Your SSH session(s) to the device as a terminal shows them |
+| POST | `/api/devices/{id}/handoff` | Open your interactive session if needed; returns `terminal_url` for the user |
+| WS   | `/api/devices/{id}/terminal` | Raw terminal on your interactive session (what `cgw term` uses) |
 | POST | `/api/devices/{id}/request` | One read-only HTTPS API call (`GET`/`HEAD`) |
 | POST | `/api/devices/{id}/vsphere/query` | Read properties of vSphere objects (vCenter / ESXi) |
 
@@ -85,7 +109,9 @@ login banner, prompts, echoed commands, output and answered questions.
 
 ```json
 {"device_id": "core-sw-01", "sessions": [
-  {"mode": "cli", "open": true, "waiting_at_prompt": false, "opened_at": "2026-12-11T09:14:02+00:00", "closed_at": null,
+  {"mode": "cli", "open": true, "waiting_at_prompt": false, "human_in_control": false,
+   "terminal_url": "http://127.0.0.1:8000/admin/sessions/9f2c41d07a3e/terminal",
+   "opened_at": "2026-12-11T09:14:02+00:00", "closed_at": null,
    "transcript": "### ... session opened: core-sw-01 (10.0.0.1:22), mode cli\ncore-sw-01# show vlan\n..."}]}
 ```
 
@@ -100,13 +126,29 @@ code. Don't guess, and don't ask the user to paste it to you. Instead:
 
 1. Run the command with `expect` set to the prompt, e.g. `{"command": "enable", "expect": "Password:"}`.
    Your session now waits at that prompt (`waiting_at_prompt: true` in `/session`).
-2. Ask the user to answer it in the gateway console: **Live sessions → Join → Answer with a secret**
-   at `http://127.0.0.1:8000/admin/sessions`. Name the device and say what the prompt is for.
-3. Poll `GET /api/devices/{id}/session` every few seconds until `waiting_at_prompt` is false, then
-   read the result in the transcript and continue with `/execute` in the same session.
+2. Give the user the session's link (`cgw link DEVICE`, or `terminal_url` from `/handoff` or `/session`)
+   and say what the prompt is for, e.g. *"core-sw-01 is waiting for the enable password. Open
+   http://127.0.0.1:8000/admin/sessions/9f2c41d07a3e/terminal, click Take over, type it, then click Hand
+   back."* They can also use **Answer with a secret** on the session's Live sessions page.
+3. Poll `GET /api/devices/{id}/session` every few seconds until `waiting_at_prompt` and
+   `human_in_control` are both false, then read the result in the transcript and continue in the same
+   session.
 
-You never see the secret: it is masked in transcripts and logs even if the device echoes it. The user
-can also type ordinary commands into your session; you will see those in the transcript.
+A secret answered with *Answer with a secret* is masked in transcripts and logs even if the device
+echoes it. One typed in the terminal is not recorded (devices don't echo passwords). The user may also
+run ordinary commands while they have control; you will see those in the transcript.
+
+### Handing a session to the user
+
+Any time the user should see or drive what you are doing (a password prompt, an interactive installer, a
+menu you can't navigate), give them the link from `cgw link DEVICE`. The page opens **read-only**: they
+watch your session live, and only **Take over** lets them type. While they have control:
+
+* `/execute` returns `success: false`, `error_type: "human_in_control"`. Wait and retry (every few seconds);
+  don't open another session to get around it.
+* Your attached `cgw term` is detached with the message *"An administrator has taken control"*.
+
+When they click **Hand back**, carry on where they left off (check the transcript first).
 
 ### `/request`
 
@@ -160,7 +202,9 @@ capped at about 1 MiB (`truncated: true` means the output was cut).
 | 200 + `success: false` | The device was reached but the operation failed; see `error_type` and `error` |
 
 `error_type` values: `auth_failed`, `timeout`, `connection_error`, `host_key_mismatch` (device SSH key
-changed, so an administrator must re-pin it), `nonzero_exit`, `powershell_error`, `error`.
+changed, so an administrator must re-pin it), `nonzero_exit`, `powershell_error`, `human_in_control` (the
+user has taken over the session in the browser: wait and retry), `terminal_attached` (your own `cgw term`
+holds the session: detach it first), `error`.
 Report `auth_failed` and `host_key_mismatch` to the user instead of retrying.
 
 ## Examples

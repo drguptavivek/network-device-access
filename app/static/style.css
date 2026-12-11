@@ -26,6 +26,7 @@ textarea { font-family:ui-monospace, monospace; font-size:12px; }
 .checks small { display:block; color:var(--muted); }
 button, .button { display:inline-block; padding:.4rem .8rem; border:1px solid var(--accent); background:var(--accent); color:#fff; border-radius:4px; font:inherit; cursor:pointer; text-decoration:none; }
 .small { padding:.15rem .5rem; font-size:12px; }
+.secondary { background:#fff; color:var(--accent); }
 .danger { background:#fff; color:var(--danger); border-color:var(--danger); }
 header .danger { background:var(--danger); color:#fff; }
 .lock { margin:0; }
@@ -38,3 +39,6 @@ table.audit td { font-size:12.5px; } table.audit tr.fail td { background:#fff5f4
 code { font-family:ui-monospace, monospace; font-size:12.5px; }
 pre.terminal { background:#10161d; color:#d6e2ee; padding:1rem; border-radius:6px; overflow:auto; max-height:75vh; font-size:12.5px; white-space:pre-wrap; }
 .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:1rem; margin-top:1rem; } .grid2 form { background:#fff; border:1px solid var(--line); border-radius:6px; padding:.75rem 1rem; }
+.xterm-host { height: 70vh; background:#10161d; padding:.5rem; border-radius:6px; }
+#takeover { margin-left:.75rem; }
+.xterm-host.watching { outline:2px dashed #6b7785; outline-offset:-2px; }

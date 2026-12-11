@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
+import json
 import re
+import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 import httpx
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
@@ -25,9 +28,9 @@ from .config import Settings
 from .db import Database
 from .devices import (COMMON_PLATFORMS, DEVICE_TYPES, PROTOCOL_LABELS, SECRET_FIELDS, ValidationError,
                       host_key_fingerprint, load_secrets, merge_secrets, protocols_of, public_view, redact,
-                      scrub_output as redact_output, validate_device)
+                      StreamMasker, scrub_output as redact_output, validate_device)
 from .http_api import HttpGateway, RequestRejected, classify_http_error
-from .ssh import SessionPool, SSHExecutor, tidy
+from .ssh import HumanInControl, SessionPool, SSHExecutor, tidy
 from .vault import AgentToken, BadPassphrase, NotInitialized, RateLimited, Vault
 from .vsphere import QueryRejected, VSphereGateway
 
@@ -116,7 +119,7 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
 
     @asynccontextmanager
     async def lifespan(_app):
-        pool.start(valid_owners=lambda: {t.id for t in vault.list_tokens()})
+        pool.start(valid_owners=lambda: {t.id for t in vault.list_tokens()} | {"admin"})
         yield
         pool.stop()
         vault.lock()  # log out of device sessions on shutdown
@@ -144,8 +147,11 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
         if not request.url.path.startswith("/static"):
             response.headers["Cache-Control"] = "no-store"
         if not request.url.path.startswith("/api"):
+            # xterm.js creates <style> elements at runtime, so the terminal page allows inline styles;
+            # scripts stay restricted to the gateway's own files everywhere.
+            styles = " style-src 'self' 'unsafe-inline';" if request.url.path.endswith("/terminal") else ""
             response.headers["Content-Security-Policy"] = (
-                "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'")
+                f"default-src 'self';{styles} frame-ancestors 'none'; form-action 'self'; base-uri 'none'")
             response.headers["X-Frame-Options"] = "DENY"
         return response
 
@@ -169,6 +175,9 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
         if protocol and protocol not in protocols_of(device):
             raise HTTPException(400, f"Device {device_id} does not have {PROTOCOL_LABELS[protocol]} enabled")
         return device
+
+    def terminal_url(request: Request, sid: str) -> str:
+        return f"{str(request.base_url).rstrip('/')}/admin/sessions/{sid}/terminal"
 
     def secrets_for(device: dict) -> dict:
         return load_secrets(vault.key(), device)
@@ -229,13 +238,15 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
                 **({"parsed": parsed, "parse_error": parse_error} if body.parse else {})}
 
     @app.get("/api/devices/{device_id}/session")
-    def ssh_session(device_id: str, token: AgentToken = Depends(agent)):
+    def ssh_session(device_id: str, request: Request, token: AgentToken = Depends(agent)):
         """The agent's SSH session(s) to this device as the terminal shows them: live ones first,
         then the most recent closed ones."""
         device = device_for(token, device_id, "ssh")
         sessions = [
             {"mode": key[2], "open": True, "opened_at": s.opened_at, "closed_at": None,
-             "waiting_at_prompt": s.at_custom_prompt, "transcript": masked(s, device, s.transcript.text())}
+             "waiting_at_prompt": s.at_custom_prompt, "human_in_control": s.human_control,
+             "terminal_url": terminal_url(request, s.sid) if key[2] != "exec" else None,
+             "transcript": masked(s, device, s.transcript.text())}
             for key, s in pool.sessions_for(token.id, device_id)
         ]
         sessions += [
@@ -244,6 +255,25 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
             for t in db.list_transcripts(token.id, device_id)
         ]
         return {"device_id": device_id, "sessions": sessions}
+
+    @app.post("/api/devices/{device_id}/handoff")
+    def handoff(device_id: str, request: Request, token: AgentToken = Depends(agent)):
+        """Open (or reuse) this agent's interactive session to the device and return a link for the
+        user: it opens the session in the browser terminal, read-only until they click Take over."""
+        device = device_for(token, device_id, "ssh")
+        secrets = secrets_for(device)
+        try:
+            s = ssh.terminal_session(device, secrets, owner=token.id)
+        except HumanInControl:
+            s = next(s for _, s in pool.sessions_for(token.id, device_id) if s.mode != "exec")
+        except Exception as exc:  # noqa: BLE001
+            db.audit(actor=token.actor, action="ssh.terminal.handoff", device_id=device_id, success=False,
+                     error="connection_error")
+            return {"device_id": device_id, "success": False, "terminal_url": None,
+                    "error": redact_output(f"{type(exc).__name__}: {exc}", secrets), "error_type": "connection_error"}
+        db.audit(actor=token.actor, action="ssh.terminal.handoff", device_id=device_id, success=True, detail=s.mode)
+        return {"device_id": device_id, "success": True, "mode": s.mode, "terminal_url": terminal_url(request, s.sid),
+                "human_in_control": s.human_control, "error": None, "error_type": None}
 
     @app.post("/api/devices/{device_id}/request")
     def api_request(device_id: str, body: ApiRequest, token: AgentToken = Depends(agent)):
@@ -300,6 +330,8 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
     @app.exception_handler(AdminRedirect)
     async def _to_unlock(request: Request, _exc: AdminRedirect):
         target = "/unlock" if vault.initialized else "/setup"
+        if vault.initialized and request.method == "GET" and not request.headers.get("hx-request"):
+            target += "?" + urlencode({"next": request.url.path})  # e.g. a terminal link from an agent
         if request.headers.get("hx-request"):
             return Response(status_code=204, headers={"HX-Redirect": target})
         return RedirectResponse(target, status_code=303)
@@ -320,8 +352,12 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
         ctx.setdefault("unlocked", vault.unlocked)
         return templates.TemplateResponse(request, name, ctx, status_code=status_code)
 
-    def login_response(sid: str) -> RedirectResponse:
-        resp = RedirectResponse("/admin/devices", status_code=303)
+    def safe_next(value) -> str:
+        value = str(value or "")
+        return value if re.fullmatch(r"/admin/[A-Za-z0-9/_-]*", value) else "/admin/devices"
+
+    def login_response(sid: str, next_path: str = "/admin/devices") -> RedirectResponse:
+        resp = RedirectResponse(safe_next(next_path), status_code=303)
         resp.set_cookie(ADMIN_COOKIE, sid, httponly=True, samesite="strict", path="/")
         return resp
 
@@ -353,7 +389,7 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
     def unlock_form(request: Request):
         if not vault.initialized:
             return RedirectResponse("/setup", status_code=303)
-        return page(request, "unlock.html")
+        return page(request, "unlock.html", next=safe_next(request.query_params.get("next")))
 
     @app.post("/unlock")
     async def unlock(request: Request):
@@ -364,12 +400,12 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
         except NotInitialized:
             return RedirectResponse("/setup", status_code=303)
         except RateLimited as exc:
-            return page(request, "unlock.html", 429, error=str(exc))
+            return page(request, "unlock.html", 429, error=str(exc), next=safe_next(form.get("next")))
         except BadPassphrase as exc:
             db.audit(actor="admin", action="unlock", success=False, error="bad_passphrase")
-            return page(request, "unlock.html", 401, error=str(exc))
+            return page(request, "unlock.html", 401, error=str(exc), next=safe_next(form.get("next")))
         db.audit(actor="admin", action="admin.login" if was_unlocked else "unlock", success=True)
-        return login_response(sid)
+        return login_response(sid, form.get("next"))
 
     @app.post("/lock")
     def lock(_s=Depends(admin)):
@@ -547,6 +583,288 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
             ' hx-swap-oob="true">'
             '<input id="secret-input" type="password" name="secret" autocomplete="new-password"'
             ' placeholder="password, enable secret, MFA code" hx-swap-oob="true">')
+
+    @app.get("/admin/sessions/{sid}/terminal", response_class=HTMLResponse)
+    def terminal_page(request: Request, sid: str, _s=Depends(admin)):
+        key, s = live_session(sid)
+        if s.mode == "exec":
+            raise HTTPException(400, "This session has no terminal (exec mode)")
+        names = {t.id: t.name for t in vault.list_tokens()}
+        owner = "you" if key[0] == "admin" else f"agent {names.get(key[0], '?')} ({key[0]})"
+        return page(request, "terminal.html", sid=sid, key=key, owner=owner)
+
+    @app.post("/admin/devices/{device_id}/terminal")
+    def open_terminal(request: Request, device_id: str, _s=Depends(admin)):
+        device = db.get_device(device_id) or _not_found()
+        if "ssh" not in protocols_of(device):
+            raise HTTPException(400, "This device has no SSH access enabled")
+        try:
+            sid = ssh.terminal_session(device, load_secrets(vault.key(), device)).sid
+        except Exception as exc:  # noqa: BLE001
+            return page(request, "devices.html", 502, devices=db.list_devices(), fingerprint=_fp,
+                        error=f"Could not open a terminal to {device_id}: "
+                              + redact_output(f"{type(exc).__name__}: {exc}", load_secrets(vault.key(), device)))
+        db.audit(actor="admin", action="ssh.terminal.open", device_id=device_id, success=True, detail=sid)
+        return RedirectResponse(f"/admin/sessions/{sid}/terminal", status_code=303)
+
+    # --- terminals: the browser (watch, then take over) and the agent's CLI (cgw term) ------------
+    # Whoever holds control "pumps" the SSH channel into the session transcript; every viewer
+    # "tails" the transcript. So watchers never touch the channel, and everything shown is recorded.
+
+    async def ws_status(ws: WebSocket, state: str, message: str) -> None:
+        await ws.send_text(json.dumps({"type": "status", "state": state, "message": message}))
+
+    def session_secrets(s, device: dict | None) -> dict:
+        secrets = load_secrets(vault.key(), device) if device and vault.unlocked else {}
+        secrets.update({f"human{i}": v for i, v in enumerate(s.human_secrets)})
+        return secrets
+
+    async def send_history(ws: WebSocket, s, device: dict | None) -> int:
+        position = s.transcript.total
+        history = masked(s, device, s.transcript.text())[-65536:]
+        if history:
+            await ws.send_bytes(history.replace("\n", "\r\n").encode())
+        return position
+
+    def _pump_once(chan, transcript, stop: threading.Event) -> bool:
+        """Move what the device sent into the transcript. False once the channel is closed."""
+        if chan.closed:
+            return False
+        deadline = time.monotonic() + 0.2
+        while time.monotonic() < deadline and not stop.is_set():
+            if chan.recv_ready():
+                data = chan.recv(65536)
+                if not data:
+                    return False
+                transcript.write(data)
+                return True
+            if chan.exit_status_ready() or chan.closed:
+                return False
+            time.sleep(0.01)
+        return True
+
+    class Pump:
+        def __init__(self, key, s):
+            self.key, self.s, self.chan, self.stop = key, s, s.conn.remote_conn, threading.Event()
+            self.task = asyncio.create_task(self.run())
+
+        async def run(self) -> str | None:
+            while not self.stop.is_set():
+                if not await asyncio.to_thread(_pump_once, self.chan, self.s.transcript, self.stop):
+                    await asyncio.to_thread(pool.drop, self.key)
+                    return "The device closed the session."
+            return None
+
+        def halt(self) -> None:
+            """Synchronous, so it also works while the connection's task is being cancelled.
+            The reader thread notices within 10 ms."""
+            self.stop.set()
+            time.sleep(0.02)
+
+    async def tail(ws: WebSocket, s, sid: str, position: int, masker: StreamMasker,
+                   stop=lambda: None) -> tuple[str, str]:
+        while True:
+            if (reason := stop()) is not None:
+                return reason
+            if pool.find(sid) is None:
+                rest = masker.flush()
+                if rest:
+                    await ws.send_bytes(rest)
+                return ("closed", "The session is closed.")
+            data, position = s.transcript.read_from(position)
+            out = masker.feed(data) if data else b""
+            if out:
+                await ws.send_bytes(out)
+            await asyncio.sleep(0.05)
+
+    def resize(chan, m: dict) -> None:
+        cols, rows = int(m.get("cols", 80)), int(m.get("rows", 24))
+        chan.resize_pty(width=max(20, min(cols, 400)), height=max(5, min(rows, 200)))
+
+    async def finish(ws: WebSocket, tasks: list) -> None:
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for t in pending:
+            t.cancel()
+        result = next(iter(done)).result()
+        if isinstance(result, tuple):  # (state, message): tell the client why, then close
+            await ws_status(ws, *result)
+            await ws.close()
+
+    @app.websocket("/admin/sessions/{sid}/ws")
+    async def terminal_ws(ws: WebSocket, sid: str):
+        """Browser terminal. Opens watch-only: output streams live, keystrokes are ignored. `takeover`
+        takes control (agents then get human_in_control) and `handback` returns to watching."""
+        origin = ws.headers.get("origin") or ""
+        if (urlsplit(origin).netloc != ws.headers.get("host")
+                or vault.admin_session(ws.cookies.get(ADMIN_COOKIE)) is None):
+            await ws.close(code=4403)  # browsers don't apply SameSite/CSRF rules to WebSockets
+            return
+        await ws.accept()
+        found = pool.find(sid)
+        if not found or found[1].mode == "exec":
+            await ws_status(ws, "closed", "This session is no longer open.")
+            await ws.close()
+            return
+        key, s = found
+        device = db.get_device(key[1])
+        chan = s.conn.remote_conn  # the raw SSH channel underneath Netmiko
+        position = await send_history(ws, s, device)
+        ctl = {"pump": None, "size": None}
+
+        async def take() -> None:
+            s.takeover_requested = True  # an attached agent terminal lets go
+            try:
+                got = await asyncio.to_thread(s.lock.acquire, True, 15)
+            finally:
+                s.takeover_requested = False
+            if not got:
+                await ws_status(ws, "watching", "The agent is still running a command; try again in a moment.")
+                return
+            s.human_control = True
+            db.audit(actor="admin", action="ssh.session.takeover", device_id=key[1], success=True, detail=sid)
+            ctl["pump"] = Pump(key, s)
+            if ctl["size"]:
+                resize(chan, ctl["size"])
+            await ws_status(ws, "control", "You have control. The agent's commands wait until you hand back.")
+
+        def give_back() -> None:
+            pump, ctl["pump"] = ctl["pump"], None
+            if pump is None:
+                return
+            pump.halt()
+            s.human_control = False
+            s.at_custom_prompt = False
+            s.last_used = time.monotonic()
+            s.lock.release()
+            db.audit(actor="admin", action="ssh.session.handback", device_id=key[1], success=True, detail=sid)
+
+        async def reader():
+            while True:
+                msg = await ws.receive()
+                if msg["type"] == "websocket.disconnect":
+                    return None
+                try:
+                    m = json.loads(msg.get("text") or "{}")
+                except ValueError:
+                    continue
+                kind = m.get("type")
+                if kind == "takeover" and ctl["pump"] is None:
+                    await take()
+                elif kind == "handback" and ctl["pump"] is not None:
+                    give_back()
+                    await ws_status(ws, "watching", "Handed back. Watching.")
+                elif kind == "resize":
+                    ctl["size"] = m
+                    if ctl["pump"] is not None:
+                        resize(chan, m)
+                elif kind == "input" and isinstance(m.get("data"), str) and ctl["pump"] is not None:
+                    await asyncio.to_thread(chan.sendall, m["data"].encode())
+
+        try:
+            await ws_status(ws, "watching", "Watching (read-only). Click Take over to type.")
+            await finish(ws, [asyncio.create_task(tail(ws, s, sid, position, StreamMasker(session_secrets(s, device)))),
+                              asyncio.create_task(reader())])
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+        finally:
+            give_back()
+
+    @app.websocket("/api/devices/{device_id}/terminal")
+    async def agent_terminal(ws: WebSocket, device_id: str, history: bool = True):
+        """The agent's own interactive terminal (used by `cgw term`): its CLI session, or a shell on
+        servers (the same session as /execute with shell: true). Bearer token; credentials masked."""
+        if ws.headers.get("origin"):  # not for web pages
+            await ws.close(code=4403)
+            return
+        await ws.accept()
+
+        async def fail(code: int, state: str, message: str) -> None:
+            await ws_status(ws, state, message)
+            await ws.close(code=code)
+
+        if not vault.unlocked:
+            return await fail(4503, "locked", "Gateway is locked")
+        scheme, _, raw = (ws.headers.get("authorization") or "").partition(" ")
+        token = vault.authenticate(raw.strip()) if scheme.lower() == "bearer" else None
+        if token is None:
+            return await fail(4401, "unauthorized", "Invalid or expired token")
+        try:
+            device = device_for(token, device_id, "ssh")
+        except HTTPException as exc:
+            return await fail(4000 + exc.status_code, "rejected", exc.detail)
+        secrets = secrets_for(device)
+        human = "An administrator has taken control of this session; wait and retry."
+        try:
+            s = await run_in_threadpool(ssh.terminal_session, device, secrets, token.id)
+        except HumanInControl:
+            return await fail(4409, "human_in_control", human)
+        except Exception as exc:  # noqa: BLE001
+            return await fail(4502, "connection_error", redact_output(f"{type(exc).__name__}: {exc}", secrets))
+        if not await asyncio.to_thread(s.lock.acquire, True, 15):
+            return await fail(4409, "busy", "A command is still running in this session; retry shortly.")
+        if s.human_control:
+            s.lock.release()
+            return await fail(4409, "human_in_control", human)
+        key = (token.id, device_id, s.mode)
+        s.agent_attached = True
+        db.audit(actor=token.actor, action="ssh.terminal.attach", device_id=device_id, success=True, detail=s.mode)
+        chan = s.conn.remote_conn
+        pump = None
+        try:
+            position = await send_history(ws, s, device) if history else s.transcript.total
+            pump = Pump(key, s)
+            await ws_status(ws, "control", "connected")
+
+            async def reader():
+                line = ""
+                while True:
+                    msg = await ws.receive()
+                    if msg["type"] == "websocket.disconnect":
+                        return None
+                    try:
+                        m = json.loads(msg.get("text") or "{}")
+                    except ValueError:
+                        continue
+                    if m.get("type") == "resize":
+                        resize(chan, m)
+                    elif m.get("type") == "input" and isinstance(m.get("data"), str):
+                        await asyncio.to_thread(chan.sendall, m["data"].encode())
+                        for ch in m["data"]:  # audit what the agent typed, line by line
+                            if ch in "\r\n":
+                                if line.strip():
+                                    db.audit(actor=token.actor, action="ssh.terminal.input", device_id=device_id,
+                                             success=True, detail=redact(line, secrets)[:500])
+                                line = ""
+                            elif ch in "\x7f\b":
+                                line = line[:-1]
+                            elif ch.isprintable():
+                                line += ch
+
+            def preempted():
+                return ("human_in_control", human) if s.takeover_requested else None
+
+            async def watch_pump():
+                reason = await pump.task
+                if reason:
+                    await asyncio.sleep(0.2)  # let the tail deliver the last output
+                    return ("closed", reason)
+                await asyncio.Event().wait()
+
+            masker = StreamMasker(session_secrets(s, device))
+            await finish(ws, [asyncio.create_task(tail(ws, s, s.sid, position, masker, preempted)),
+                              asyncio.create_task(reader()),
+                              asyncio.create_task(watch_pump())])
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+        finally:
+            if pump is not None:
+                pump.halt()
+            s.agent_attached = False
+            s.at_custom_prompt = False
+            s.last_used = time.monotonic()
+            s.lock.release()
+            db.audit(actor=token.actor, action="ssh.terminal.detach", device_id=device_id, success=True,
+                     detail=s.mode)
 
     @app.post("/admin/sessions/{sid}/close")
     def session_close(sid: str, _s=Depends(admin)):

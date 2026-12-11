@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block title %}{{ key[1] }} · terminal · Credential Gateway{% endblock %}
+{% block content %}
+<link rel="stylesheet" href="/static/xterm/xterm.css">
+<script src="/static/xterm/xterm.js" defer></script>
+<script src="/static/xterm/addon-fit.js" defer></script>
+<script src="/static/terminal.js" defer></script>
+<div class="bar">
+  <h1>Terminal: <code>{{ key[1] }}</code> <small>({{ key[2] }} session of {{ owner }})</small></h1>
+  <div>
+    <span id="term-status" class="hint">connecting…</span>
+    <button id="takeover" class="small" disabled>Take over</button>
+    <a class="button small secondary" href="{{ '/admin/sessions' if key[0] == 'admin' else '/admin/sessions/' ~ sid }}">Back</a>
+  </div>
+</div>
+<div id="terminal" class="xterm-host watching" data-sid="{{ sid }}"></div>
+<p class="hint">The terminal opens <strong>read-only</strong>: you see the session live as it happens.
+   Click <strong>Take over</strong> to type{% if key[0] != "admin" %}; while you have control the agent's commands
+   wait (<code>human_in_control</code>), and <strong>Hand back</strong> returns the session to the agent{% endif %}.
+   Everything the device shows is recorded in the session transcript; your keystrokes are not
+   (passwords you type stay out of it unless the device echoes them).</p>
+{% endblock %}

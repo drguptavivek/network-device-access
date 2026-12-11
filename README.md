@@ -19,7 +19,10 @@ The gateway does not discover, model, correlate or report on anything. That is t
  POST /api/devices/X/request  ───────────▶                → HTTPS client          ─────▶ vCenter, iLO, Proxmox,
                                                                                           Aruba CX, NetBox, PSM…
  POST /api/devices/X/vsphere/query ──────▶                → pyVmomi (read-only)   ─────▶ vCenter, ESXi
+ WS   /api/devices/X/terminal ◀──────────▶                → live SSH terminal     ─────▶ (cgw term)
                               ◀───────────   output / status / body (credentials scrubbed) + audit log
+
+ administrator's browser: admin console, Live sessions, terminal (watch → Take over → Hand back)
 ```
 
 ## Supported devices and how they are reached
@@ -50,7 +53,7 @@ they share one set of credentials. Register a second record if a method needs di
 Needs Python 3.12+ and [uv](https://docs.astral.sh/uv/).
 
 ```bash
-git clone REPOSITORY_URL credential-gateway
+git clone https://github.com/drguptavivek/network-device-access.git credential-gateway
 cd credential-gateway
 uv sync
 uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
@@ -66,6 +69,22 @@ The database goes to `~/.local/share/credential-gateway/gateway.db` unless `GATE
 See [.env.example](.env.example) for all settings. To run it as a service, see
 [deploy/credential-gateway.service](deploy/credential-gateway.service).
 
+### The `cgw` command-line client
+
+[cli/cgw](cli/cgw) is a single-file client for agents (and for you at a shell). It needs only `uv`, which
+fetches its two dependencies (`httpx`, `websockets`) on first run. Put it on the agent's `PATH`:
+
+```bash
+sudo ln -s "$PWD/cli/cgw" /usr/local/bin/cgw
+cgw devices
+cgw exec core-sw-01 'show vlan'
+cgw term srv-01                      # interactive terminal; Ctrl-] detaches
+cgw term srv-01 --send 'df -h'       # scripted: type a line, print the output
+cgw link srv-01                      # a link for the user to watch / take over in the browser
+```
+
+It reads `GATEWAY_URL` and `GATEWAY_TOKEN` like the REST API. `cgw --help` lists every command.
+
 To reach the admin UI from your workstation, use an SSH tunnel and keep the gateway on localhost:
 `ssh -L 8000:127.0.0.1:8000 you@gateway-server`, then browse to <http://127.0.0.1:8000>.
 
@@ -80,11 +99,37 @@ To reach the admin UI from your workstation, use an SSH tunnel and keep the gate
    export GATEWAY_TOKEN=cgw_...
    ```
 4. Give those two variables to the agent session together with [AGENTS.md](AGENTS.md).
-5. **Live sessions** shows every SSH session agents hold open. **Join** one to watch it live or type into
-   it, for example when an agent stops at a password or MFA prompt. Use *Answer with a secret*: the
-   agent never sees what you type, and it is masked in transcripts and the audit log.
+5. **Live sessions** shows every SSH session agents hold open. **Join** one to watch it live or answer a
+   prompt, for example when an agent stops at a password or MFA prompt. Use *Answer with a secret*: the
+   agent never sees what you type, and it is masked in transcripts and the audit log. **Open in terminal**
+   gives you the same session in a real terminal (see [Terminals](#terminals)). Agents can also send you a
+   link straight to it.
 6. **Lock** when you are done. This wipes the key from memory, logs out of device sessions and invalidates
    every token. A restart has the same effect.
+
+## Terminals
+
+Every interactive SSH session (a network CLI, or a shell on a server) can be used as a real terminal,
+with full-screen programs, Ctrl-C and resizing. Both sides use the same session:
+
+* **You, in the browser**: from **Live sessions → Open in terminal**, from a link an agent gives you, or
+  **Terminal** on the device list (your own session to the device). The terminal opens **read-only**:
+  you watch the session live, including the agent's commands as it runs them. **Take over** gives you
+  the keyboard. While you have control the agent's commands are refused with `human_in_control`, and if
+  the agent's own terminal is attached it is detached. **Hand back** returns the session to the agent.
+* **The agent, with `cgw term`**: interactive in a TTY, or scripted with `--send`. Output reaching the
+  agent has stored credentials masked, even when a value is split across two network reads. Each line
+  the agent types is written to the audit log.
+* **Links**: `cgw link DEVICE` (or `POST /api/devices/{id}/handoff`) opens the agent's session if needed
+  and returns `http://127.0.0.1:8000/admin/sessions/<id>/terminal`. The agent shows it to you. If you
+  aren't signed in, the link goes through the unlock page and then on to the terminal.
+
+Everything the device shows is recorded in the session transcript. Your keystrokes in the browser are not
+recorded (so a password you type stays out of it unless the device echoes it).
+
+The terminal page loads [xterm.js](https://xtermjs.org/) from the gateway itself (vendored under
+`app/static/xterm/`, MIT licence). Because xterm.js creates styles at runtime, that one page's CSP allows
+inline styles; scripts stay `'self'` only.
 
 ## Registering devices
 
@@ -122,7 +167,9 @@ Use **read-only accounts** on the devices. That is the main safeguard. The gatew
 | Credential leakage | No API returns secrets. Stored secret values and session tokens are masked as `********` in any output. Audit entries redact `password …`-style text. |
 | Unlock brute force | Exponential back-off after 5 failed attempts |
 | Admin UI | Session cookie (HttpOnly, SameSite=Strict) plus CSRF token, strict CSP, Host-header allow-list, cross-origin POSTs refused |
-| Human in the loop | The administrator can join an agent's live session and answer prompts with hidden input |
+| Human in the loop | The administrator can watch an agent's live session, answer prompts with hidden input, or take over the terminal; the agent waits until it is handed back |
+| Terminal WebSockets | The browser socket needs the admin session cookie and a same-origin `Origin` header (browsers apply neither SameSite nor CSRF checks to WebSockets). The agent socket needs the bearer token and refuses any request that carries an `Origin` header, so web pages can't use it. |
+| Hand-off links | A link carries only a session handle; opening it still needs the admin passphrase. After unlock the gateway redirects only to its own `/admin/` paths. |
 | Session transcripts | Every SSH session is recorded as the terminal showed it (credentials masked), visible to its agent via `/session` and saved on close; the audit log links each one |
 | Destination control | Agents name a registered device, never a host. HTTPS paths cannot leave the registered base URL; redirects are not followed. |
 | SSH host keys | Pinned on first use; a changed key is refused with `host_key_mismatch` |

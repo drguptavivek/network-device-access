@@ -1,0 +1,316 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["httpx>=0.28", "websockets>=15"]
+# ///
+r"""cgw: command-line client for the Credential Gateway.
+
+Reads GATEWAY_URL and GATEWAY_TOKEN from the environment. The gateway logs in to devices for you;
+this tool never sees device credentials.
+
+  cgw status                                  gateway and token state
+  cgw devices                                 devices this token may use
+  cgw device ID                               one device's details
+  cgw exec ID 'show vlan' [--shell] [--expect RE] [--reset] [--parse] [--json]
+  cgw session ID                              the session as a terminal shows it (transcript)
+  cgw request ID /redfish/v1/Systems/1 [-p key=value ...]
+  cgw vsphere ID HostSystem name summary.hardware [--moref host-42]
+  cgw term ID                                 interactive terminal (Ctrl-] to detach)
+  cgw term ID --send 'top -bn1 | head' [--idle 2]   type a line, print output until quiet
+  cgw term ID --send $'\x03' --no-enter              press Ctrl-C
+  cgw link ID                                 print a link the user opens to watch / take over
+
+Exit status: 0 on success; for `exec`, the command's exit code (or 1 if it failed); 2 for usage
+or gateway errors.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import re
+import signal
+import sys
+
+import httpx
+
+ANSI = re.compile(r"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|[()][0-9A-B]|[=>78])")
+DETACH = "\x1d"  # Ctrl-]
+
+
+def die(message: str, code: int = 2):
+    print(f"cgw: {message}", file=sys.stderr)
+    sys.exit(code)
+
+
+def config() -> tuple[str, str]:
+    url, token = os.environ.get("GATEWAY_URL", "http://127.0.0.1:8000"), os.environ.get("GATEWAY_TOKEN")
+    if not token:
+        die("GATEWAY_TOKEN is not set")
+    return url.rstrip("/"), token
+
+
+def api(method: str, path: str, body: dict | None = None):
+    url, token = config()
+    try:
+        r = httpx.request(method, url + path, json=body, timeout=330,
+                          headers={"Authorization": f"Bearer {token}"})
+    except httpx.HTTPError as exc:
+        die(f"cannot reach the gateway at {url}: {exc}")
+    if r.status_code >= 400:
+        try:
+            detail = r.json().get("detail")
+        except ValueError:
+            detail = r.text
+        die(f"HTTP {r.status_code}: {detail}")
+    return r.json()
+
+
+def show(data) -> None:
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def cmd_exec(a) -> int:
+    body = {"command": a.command, "timeout": a.timeout, "shell": a.shell, "reset": a.reset, "parse": a.parse}
+    if a.expect:
+        body["expect"] = a.expect
+    if a.protocol:
+        body["protocol"] = a.protocol
+    res = api("POST", f"/api/devices/{a.device}/execute", body)
+    if a.json:
+        show(res)
+    else:
+        if res["output"]:
+            print(res["output"], end="" if res["output"].endswith("\n") else "\n")
+        if res.get("parsed") is not None:
+            show(res["parsed"])
+        if not res["success"] and res.get("error"):
+            print(f"cgw: {res['error_type']}: {res['error']}", file=sys.stderr)
+    if res.get("exit_code") is not None:
+        return res["exit_code"]
+    return 0 if res["success"] else 1
+
+
+def cmd_session(a) -> int:
+    res = api("GET", f"/api/devices/{a.device}/session")
+    if a.json:
+        show(res)
+        return 0
+    for s in res["sessions"]:
+        if s["open"] or a.all:
+            state = "open" if s["open"] else f"closed {s['closed_at']}"
+            extra = ", waiting at a prompt" if s.get("waiting_at_prompt") else ""
+            extra += ", an administrator has control" if s.get("human_in_control") else ""
+            print(f"=== {s['mode']} session, {state}{extra}")
+            print(s["transcript"])
+    return 0
+
+
+def cmd_request(a) -> int:
+    params = dict(p.split("=", 1) for p in a.param)
+    res = api("POST", f"/api/devices/{a.device}/request",
+              {"method": a.method, "path": a.path, "params": params, "timeout": a.timeout})
+    show(res if a.json else res["body"])
+    return 0 if res["success"] else 1
+
+
+def cmd_vsphere(a) -> int:
+    body = {"type": a.type, "properties": a.properties, "limit": a.limit}
+    if a.moref:
+        body["moref"] = a.moref
+    res = api("POST", f"/api/devices/{a.device}/vsphere/query", body)
+    show(res if a.json else res.get("objects", res))
+    return 0 if res["success"] else 1
+
+
+def cmd_link(a) -> int:
+    res = api("POST", f"/api/devices/{a.device}/handoff")
+    if not res["success"]:
+        die(f"{res['error_type']}: {res['error']}", 1)
+    print(res["terminal_url"])
+    return 0
+
+
+# --- terminal ------------------------------------------------------------------------------------
+
+async def terminal(a) -> int:
+    from websockets.asyncio.client import connect
+    from websockets.exceptions import ConnectionClosed, InvalidStatus
+
+    url, token = config()
+    ws_url = re.sub(r"^http", "ws", url) + f"/api/devices/{a.device}/terminal"
+    interactive = a.send is None and sys.stdin.isatty() and sys.stdout.isatty()
+    keys = a.send if a.send is not None else (None if interactive else sys.stdin.read())
+    if a.send is not None and not a.no_enter and not keys.endswith(("\n", "\r")):
+        keys += "\n"  # --send 'show vlan' presses Enter, like typing it
+    if not interactive:
+        ws_url += "?history=" + ("true" if a.history else "false")
+    try:
+        ws = await connect(ws_url, additional_headers={"Authorization": f"Bearer {token}"},
+                           max_size=None, open_timeout=60)
+    except (OSError, InvalidStatus) as exc:
+        die(f"cannot open a terminal: {exc}")
+
+    state = {"connected": False, "error": None}
+    out = sys.stdout.buffer
+
+    def on_status(msg: dict) -> None:
+        if msg.get("state") == "control":
+            state["connected"] = True
+        else:
+            state["error"] = f"{msg.get('state')}: {msg.get('message')}"
+            print(f"\r\ncgw: {msg.get('message')}", file=sys.stderr)
+
+    async with ws:
+        if interactive:
+            return await interactive_loop(ws, out, on_status, state, ConnectionClosed)
+        # scripted: wait until connected, send the keys, print what comes back until the device is quiet
+        printed = bytearray()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + a.timeout
+        sent = keys == ""
+        try:
+            while True:
+                wait = a.idle if (sent and state["connected"]) else max(0.1, deadline - loop.time())
+                try:
+                    msg = await asyncio.wait_for(ws.recv(), timeout=min(wait, max(0.1, deadline - loop.time())))
+                except TimeoutError:
+                    if not state["connected"] or loop.time() >= deadline or sent:
+                        break
+                    continue
+                if isinstance(msg, str):
+                    on_status(json.loads(msg))
+                    if state["error"]:
+                        break
+                    if state["connected"] and not sent:
+                        await ws.send(json.dumps({"type": "input", "data": keys.replace("\n", "\r")}))
+                        sent = True
+                else:
+                    printed += msg
+                if loop.time() >= deadline:
+                    break
+        except ConnectionClosed:
+            pass
+        text = printed.decode(errors="replace")
+        if not a.raw:
+            text = ANSI.sub("", text).replace("\r\n", "\n").replace("\r", "")
+        sys.stdout.write(text)
+        sys.stdout.flush()
+        return 1 if state["error"] else 0
+
+
+async def interactive_loop(ws, out, on_status, state, ConnectionClosed) -> int:
+    import termios
+    import tty
+
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+    def size_msg() -> str:
+        cols, rows = os.get_terminal_size()
+        return json.dumps({"type": "resize", "cols": cols, "rows": rows})
+
+    def on_stdin() -> None:
+        data = os.read(fd, 4096).decode(errors="replace")
+        if DETACH in data:
+            queue.put_nowait(data.split(DETACH)[0])
+            queue.put_nowait(None)
+        else:
+            queue.put_nowait(data)
+
+    async def from_device():
+        async for msg in ws:
+            if isinstance(msg, str):
+                on_status(json.loads(msg))
+            else:
+                out.write(msg)
+                out.flush()
+
+    async def to_device():
+        await ws.send(size_msg())
+        while (data := await queue.get()) is not None:
+            if data:
+                await ws.send(json.dumps({"type": "input", "data": data}))
+
+    print("cgw: connected; Ctrl-] detaches (the session stays open).", file=sys.stderr)
+    tty.setraw(fd)
+    loop.add_reader(fd, on_stdin)
+    loop.add_signal_handler(signal.SIGWINCH, lambda: asyncio.ensure_future(ws.send(size_msg())))
+    try:
+        tasks = [asyncio.create_task(from_device()), asyncio.create_task(to_device())]
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for t in pending:
+            t.cancel()
+        for t in done:
+            if t.exception() and not isinstance(t.exception(), ConnectionClosed):
+                raise t.exception()
+    finally:
+        loop.remove_reader(fd)
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        print("\r\ncgw: detached.", file=sys.stderr)
+    return 1 if state["error"] else 0
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="cgw", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status")
+    sub.add_parser("devices")
+    s = sub.add_parser("device"); s.add_argument("device")
+    s = sub.add_parser("exec", help="run one command")
+    s.add_argument("device"); s.add_argument("command")
+    s.add_argument("--shell", action="store_true", help="persistent shell (servers)")
+    s.add_argument("--expect", help="regex of a prompt to stop at")
+    s.add_argument("--reset", action="store_true"); s.add_argument("--parse", action="store_true")
+    s.add_argument("--protocol", choices=["ssh", "winrm"]); s.add_argument("--timeout", type=int, default=30)
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("session"); s.add_argument("device")
+    s.add_argument("--all", action="store_true", help="include closed sessions"); s.add_argument("--json", action="store_true")
+    s = sub.add_parser("request"); s.add_argument("device"); s.add_argument("path")
+    s.add_argument("-p", "--param", action="append", default=[], metavar="KEY=VALUE")
+    s.add_argument("--method", default="GET", choices=["GET", "HEAD"]); s.add_argument("--timeout", type=int, default=30)
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("vsphere"); s.add_argument("device"); s.add_argument("type"); s.add_argument("properties", nargs="+")
+    s.add_argument("--moref"); s.add_argument("--limit", type=int, default=500); s.add_argument("--json", action="store_true")
+    s = sub.add_parser("term", help="interactive terminal, or scripted with --send / stdin")
+    s.add_argument("device")
+    s.add_argument("--send", help="keys to send, then Enter (newline = Enter; $'\\x03' is Ctrl-C)")
+    s.add_argument("--no-enter", action="store_true", help="with --send: don't press Enter at the end")
+    s.add_argument("--idle", type=float, default=2.0, help="scripted: stop after this many quiet seconds")
+    s.add_argument("--timeout", type=float, default=60, help="scripted: stop after this many seconds in all")
+    s.add_argument("--history", action="store_true", help="scripted: also print the session so far")
+    s.add_argument("--raw", action="store_true", help="scripted: keep terminal escape codes")
+    s = sub.add_parser("link", help="print a browser link for the user to watch or take over the session")
+    s.add_argument("device")
+    a = p.parse_args(argv)
+
+    match a.cmd:
+        case "status":
+            show(api("GET", "/api/status")); return 0
+        case "devices":
+            for d in api("GET", "/api/devices"):
+                print(f"{d['id']:<24} {d['device_type']:<14} {d['host']:<22} {','.join(d['protocols'])}")
+            return 0
+        case "device":
+            show(api("GET", f"/api/devices/{a.device}")); return 0
+        case "exec":
+            return cmd_exec(a)
+        case "session":
+            return cmd_session(a)
+        case "request":
+            return cmd_request(a)
+        case "vsphere":
+            return cmd_vsphere(a)
+        case "term":
+            return asyncio.run(terminal(a))
+        case "link":
+            return cmd_link(a)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

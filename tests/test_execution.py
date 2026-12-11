@@ -361,7 +361,7 @@ def test_admin_answers_password_prompt_hidden_from_agent(client, admin, app, mon
 def test_live_sessions_admin_only(client, admin, linux, monkeypatch):
     client.cookies.clear()
     r = client.get("/admin/sessions", headers=bearer(linux), follow_redirects=False)
-    assert r.status_code == 303 and r.headers["location"] == "/unlock"
+    assert r.status_code == 303 and r.headers["location"].startswith("/unlock?next=%2Fadmin%2F")
 
 
 # --- Cisco structured parsing (Genie) ----------------------------------------------------------

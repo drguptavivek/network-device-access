@@ -89,7 +89,7 @@ def test_agent_token_cannot_use_admin(client, admin):
     token = new_token(client, admin)
     client.cookies.clear()
     r = client.get("/admin/tokens", headers=bearer(token), follow_redirects=False)
-    assert r.status_code == 303 and r.headers["location"] == "/unlock"
+    assert r.status_code == 303 and r.headers["location"].startswith("/unlock?next=%2Fadmin%2F")
     r = client.post("/admin/tokens", data={"name": "x"}, headers=bearer(token), follow_redirects=False)
     assert r.status_code == 303
 

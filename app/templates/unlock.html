@@ -4,6 +4,7 @@
   <h1>{{ "Sign in" if unlocked else "Unlock" }}</h1>
   {% if unlocked %}<p class="hint">The store is unlocked; enter the passphrase to open the admin console.</p>{% endif %}
   <form method="post" action="/unlock">
+    <input type="hidden" name="next" value="{{ next or '/admin/devices' }}">
     <label>Passphrase <input type="password" name="passphrase" required autocomplete="current-password" autofocus></label>
     <button type="submit">{{ "Sign in" if unlocked else "Unlock" }}</button>
   </form>
