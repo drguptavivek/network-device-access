@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import base64
 import binascii
+import functools
 import hashlib
 import re
 from dataclasses import dataclass
 from urllib.parse import urlsplit
-
-from netmiko.ssh_dispatcher import CLASS_MAPPER
 
 from . import crypto
 from .tls import parse_pins, validate_pins
@@ -61,7 +60,14 @@ COMMON_PLATFORMS = [
     "dell_os10", "dell_force10", "huawei", "fortinet", "paloalto_panos", "checkpoint_gaia",
     "mikrotik_routeros", "linux",
 ]
-NETMIKO_PLATFORMS = frozenset(CLASS_MAPPER)
+
+
+@functools.cache
+def netmiko_platforms() -> frozenset[str]:
+    """Netmiko's driver names, loaded on first use: importing netmiko costs memory at start-up."""
+    from netmiko.ssh_dispatcher import CLASS_MAPPER
+    return frozenset(CLASS_MAPPER)
+
 
 SECRET_FIELDS = ("password", "private_key", "key_passphrase", "api_token", "enable_password")
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -127,7 +133,7 @@ def validate_device(form: dict, *, existing: dict | None = None) -> dict:
         platform = platform or spec.default_platform
         if spec.needs_platform and not platform:
             raise ValidationError("Network devices need a Netmiko platform (e.g. aruba_aoscx)")
-        if platform and platform not in NETMIKO_PLATFORMS:
+        if platform and platform not in netmiko_platforms():
             raise ValidationError(f"Unknown Netmiko platform {platform!r}")
     else:
         platform = None

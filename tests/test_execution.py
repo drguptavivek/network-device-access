@@ -418,8 +418,7 @@ class FakePsrp:
 
 
 def test_winrm_powershell(client, admin, monkeypatch):
-    import app.windows as win
-    monkeypatch.setattr(win, "Client", FakePsrp)
+    monkeypatch.setattr("pypsrp.client.Client", FakePsrp)
     add_device(client, admin, id="hv-01", name="Hyper-V", host="10.3.0.5", device_type="hyperv",
                protocols=["winrm", "ssh"], username="CORP\\svc-ro", password="HvPass-12345")
     token = new_token(client, admin)
@@ -435,8 +434,7 @@ def test_winrm_powershell(client, admin, monkeypatch):
 
 
 def test_winrm_powershell_error(client, admin, monkeypatch):
-    import app.windows as win
-    monkeypatch.setattr(win, "Client", FakePsrp)
+    monkeypatch.setattr("pypsrp.client.Client", FakePsrp)
     monkeypatch.setattr(FakePsrp, "result", ("", ["Get-VM : Hyper-V was unable to find a virtual machine"], True))
     add_device(client, admin, id="win-02", name="Win", host="10.3.0.6", device_type="windows",
                protocols=["winrm"], winrm_port="5986", username="u", password="p-12345678")

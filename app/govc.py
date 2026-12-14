@@ -18,12 +18,10 @@ from __future__ import annotations
 import os
 import re
 import select
-import shlex
 import shutil
 import signal
 import subprocess
 import tempfile
-import threading
 import time
 from typing import Callable
 

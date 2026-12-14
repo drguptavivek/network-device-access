@@ -7,14 +7,19 @@ Use DOMAIN\\user or user@domain for domain accounts.
 
 from __future__ import annotations
 
-from pypsrp.client import Client
+from typing import TYPE_CHECKING
 
 from .devices import scrub_output
 from .ssh import ExecResult
 from .tls import Pinning, endpoint, is_mismatch
 
+if TYPE_CHECKING:
+    from pypsrp.client import Client
+
 
 def _client(device: dict, secrets: dict, timeout: int, tls: Pinning) -> Client:
+    from pypsrp.client import Client  # imported on first use: keeps start-up memory down
+
     port = device.get("winrm_port") or 5985
     client = Client(
         device["host"], port=port, ssl=port == 5986, auth="ntlm", encryption="auto",

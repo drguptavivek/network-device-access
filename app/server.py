@@ -108,7 +108,8 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
         db.audit(actor=f"token:{owner}", action="ssh.session.closed", device_id=device_id, success=True,
                  detail=str(tid))
 
-    pool = SessionPool(idle_seconds=settings.ssh_session_idle_seconds, on_close=save_transcript)
+    pool = SessionPool(idle_seconds=settings.ssh_session_idle_seconds, max_sessions=settings.max_sessions,
+                       transcript_bytes=settings.transcript_bytes, on_close=save_transcript)
 
     def pin_host_key(device_id: str, key_line: str) -> None:
         db.set_host_key(device_id, key_line)

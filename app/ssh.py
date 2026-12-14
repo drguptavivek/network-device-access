@@ -164,10 +164,12 @@ class SessionPool:
     """Open SSH connections keyed by (owner, device_id, mode). Owner is the agent token id."""
 
     def __init__(self, idle_seconds: int = 300, max_sessions: int = 20,
-                 on_close: Callable[[tuple, "_Session"], None] | None = None):
+                 on_close: Callable[[tuple, "_Session"], None] | None = None,
+                 transcript_bytes: int = 262_144):
         self.on_close = on_close  # e.g. persist the transcript
         self.idle_seconds = idle_seconds
         self.max_sessions = max_sessions
+        self.transcript_bytes = transcript_bytes  # in-memory cap per session
         self._sessions: dict[tuple, _Session] = {}
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -199,7 +201,7 @@ class SessionPool:
                 return session, True
             session.lock.release()
             self.drop(key)
-        transcript = Transcript()
+        transcript = Transcript(self.transcript_bytes)
         transcript.write(f"### {_now()} session opened: {device['id']} ({device['host']}:{device['port']}), "
                          f"mode {mode}\n".encode())
         session = _Session(connect(transcript), mode, device.get("updated_at"), transcript)
