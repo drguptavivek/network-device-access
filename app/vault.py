@@ -215,7 +215,7 @@ class Vault:
             name=name.strip()[:64] or "unnamed",
             created_at=now,
             expires_at=now + timedelta(minutes=ttl),
-            device_ids=frozenset(device_ids) if device_ids else None,
+            device_ids=None if device_ids is None else frozenset(device_ids),  # [] allows none
             token_hash=_hash_token(raw),
         )
         with self._lock:

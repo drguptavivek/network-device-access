@@ -279,7 +279,7 @@ class StreamMasker:
 
 def scrub_output(text: str, secrets: dict) -> str:
     """Remove stored credential values from device output (but leave other content intact)."""
-    for value in secrets.values():
-        if isinstance(value, str) and len(value) >= 4:
-            text = text.replace(value, "********")
+    values = {v for v in secrets.values() if isinstance(v, str) and len(v) >= 4}
+    for value in sorted(values, key=len, reverse=True):  # longest first: `abcd` inside `abcd1234`
+        text = text.replace(value, "********")
     return text

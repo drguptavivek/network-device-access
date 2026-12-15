@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from html import escape
 import hmac
 import json
 import re
@@ -34,7 +35,7 @@ from .govc import GovcSessions
 from .pvesh import PveshSessions
 from .tls import Pinning, is_mismatch, parse_pins
 from .http_api import HttpGateway, RequestRejected, classify_http_error
-from .ssh import HumanInControl, SessionPool, SSHExecutor, tidy
+from .ssh import HumanInControl, SessionPool, SSHExecutor, compile_expect, tidy
 from .vault import AgentToken, BadPassphrase, NotInitialized, RateLimited, Vault
 from .vsphere import QueryRejected, VSphereGateway
 
@@ -57,10 +58,7 @@ class ExecuteRequest(BaseModel):
     @classmethod
     def valid_regex(cls, v: str | None) -> str | None:
         if v is not None:
-            try:
-                re.compile(v)
-            except re.error as exc:
-                raise ValueError(f"expect is not a valid regular expression: {exc}") from exc
+            compile_expect(v)  # ValueError (422) outside the safe subset
         return v
 
     @field_validator("command")
@@ -88,6 +86,17 @@ class VSphereQuery(BaseModel):
 
 class AdminRedirect(Exception):
     pass
+
+
+async def acquire_lock(lock: threading.Lock, timeout: float) -> bool:
+    """Wait for a session lock in a thread. If the waiting task is cancelled (the browser tab closed),
+    a lock the thread still obtains is released, instead of being held forever."""
+    fut = asyncio.ensure_future(asyncio.to_thread(lock.acquire, True, timeout))
+    try:
+        return await asyncio.shield(fut)
+    except asyncio.CancelledError:
+        fut.add_done_callback(lambda f: lock.release() if not f.cancelled() and f.result() else None)
+        raise
 
 
 def create_app(settings: Settings | None = None, http_transport: httpx.BaseTransport | None = None) -> FastAPI:
@@ -520,6 +529,7 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
             return page(request, "device_form.html", 400, device={**existing, **raw, "id": device_id},
                         stored=set(old), error=str(exc), platforms=COMMON_PLATFORMS, is_new=False)
         secrets = merge_secrets(old, raw)
+        pool.drop_where(lambda k: k[1] == device_id)  # sessions use the old host/credentials/permissions
         http.forget(device_id)
         vsphere.forget(device_id)
         db.update_device(device_id, data, crypto.encrypt_secrets(vault.key(), device_id, secrets))
@@ -530,6 +540,7 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
 
     @app.post("/admin/devices/{device_id}/delete")
     def delete_device(device_id: str, _s=Depends(admin)):
+        pool.drop_where(lambda k: k[1] == device_id)  # before the row goes: transcripts are masked with it
         http.forget(device_id)
         vsphere.forget(device_id)
         db.delete_device(device_id)
@@ -575,7 +586,11 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
             ttl = int(form.get("ttl_minutes") or settings.default_token_ttl_minutes)
         except ValueError:
             ttl = settings.default_token_ttl_minutes
-        device_ids = [d for d in form.getlist("device_ids") if db.get_device(d)]
+        device_ids = [str(d) for d in form.getlist("device_ids")]
+        unknown = [d for d in device_ids if not db.get_device(d)]
+        if unknown:  # never widen a restricted token to "all devices" because its devices are gone
+            return HTMLResponse(f"Unknown device(s): {escape(', '.join(unknown))}. Reload the page and try again.",
+                                status_code=400)
         raw, token = vault.create_token(str(form.get("name", "")), ttl, device_ids or None)
         db.audit(actor="admin", action="token.create", success=True,
                  detail=f"{token.id}:{token.name} devices={','.join(device_ids) or 'all'} expires={token.expires_at:%Y-%m-%d %H:%M}Z")
@@ -774,7 +789,7 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
         async def take() -> None:
             s.takeover_requested = True  # an attached agent terminal lets go
             try:
-                got = await asyncio.to_thread(s.lock.acquire, True, 15)
+                got = await acquire_lock(s.lock, 15)
             finally:
                 s.takeover_requested = False
             if not got:
@@ -861,7 +876,7 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
             return await fail(4409, "human_in_control", human)
         except Exception as exc:  # noqa: BLE001
             return await fail(4502, "connection_error", redact_output(f"{type(exc).__name__}: {exc}", secrets))
-        if not await asyncio.to_thread(s.lock.acquire, True, 15):
+        if not await acquire_lock(s.lock, 15):
             return await fail(4409, "busy", "A command is still running in this session; retry shortly.")
         if s.human_control:
             s.lock.release()
@@ -901,8 +916,22 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
                             elif ch.isprintable():
                                 line += ch
 
+            version, checked = device.get("updated_at"), time.monotonic()
+
             def preempted():
-                return ("human_in_control", human) if s.takeover_requested else None
+                nonlocal checked
+                if s.takeover_requested:
+                    return ("human_in_control", human)
+                if time.monotonic() - checked >= 2:  # the token or the device may have changed since attaching
+                    checked = time.monotonic()
+                    now = vault.authenticate(raw.strip()) if vault.unlocked else None
+                    current = db.get_device(device_id)
+                    if now is None:
+                        return ("unauthorized", "The token has expired or was revoked.")
+                    if (not current or not current["enabled"] or not now.allows(device_id)
+                            or current.get("updated_at") != version):
+                        return ("rejected", "The device was changed, disabled or removed; reconnect.")
+                return None
 
             async def watch_pump():
                 reason = await pump.task

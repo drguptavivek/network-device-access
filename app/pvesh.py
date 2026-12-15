@@ -14,7 +14,9 @@ What may run (see `check`):
 * `get`, `ls`, `usage` and `help` always (they only read);
 * `set`, `create` and `delete` only on devices with "allow changes";
 * never: API paths that hand out credentials, tickets or consoles (`/access/ticket`, `/access/password`,
-  creating API tokens, termproxy/vncproxy/spiceproxy/vncwebsocket) and the batch `/nodes/{node}/execute`.
+  termproxy/vncproxy/spiceproxy/vncwebsocket), the batch `/nodes/{node}/execute`, the guest agent's
+  file and exec calls, the QEMU monitor and sendkey, backup file-restore and ACME DNS plugins;
+* never changes under `/access` (users, API tokens, ACLs, realms, two-factor), even with "allow changes".
 """
 
 from __future__ import annotations
@@ -41,10 +43,15 @@ ALWAYS_BLOCKED = [  # (pattern, why)
     (rf"^{GUEST}/(termproxy|vncproxy|spiceproxy|vncwebsocket|mtunnel|mtunnelwebsocket)$",
      "it opens a console or tunnel to the guest"),
     (rf"^{NODE}/execute$", "it runs a batch of other API calls"),
+    (rf"^{GUEST}/agent/(file-read|file-write|exec|exec-status|set-user-password)$",
+     "it reads or writes files, runs programs or sets passwords inside the guest"),
+    (rf"^{GUEST}/(monitor|sendkey)$", "it sends commands or keystrokes to the guest"),
+    (rf"^{NODE}/storage/[^/]+/file-restore(/.*)?$", "it reads files out of backups"),
+    (r"^/cluster/acme/plugins(/.*)?$", "ACME DNS plugins hold DNS provider credentials"),
 ]
 WRITE_BLOCKED = [  # blocked for set/create/delete even when changes are allowed
-    (r"^/access/users/[^/]+/token(/.*)?$", "API tokens are credentials; create them yourself in Proxmox"),
-    (r"^/access/tfa(/.*)?$", "it changes two-factor authentication"),
+    (r"^/access(/.*)?$", "users, API tokens, permissions, realms and two-factor settings are managed in "
+                         "Proxmox itself, not by agents"),
 ]
 
 

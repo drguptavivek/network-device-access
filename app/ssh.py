@@ -45,6 +45,57 @@ def _prompt_pattern(conn) -> str:
     return re.escape(conn.base_prompt) + r"[^\n]{0,40}?[>#$%\]]\s*$"
 SHELL_DRIVER = {"linux": "linux", "esxi": "linux", "proxmox": "linux", "vcenter": "linux"}  # else "generic"
 
+# `expect` patterns come from agents. Python's regex engine backtracks and holds the GIL, so a pattern
+# like `(a+)+$` (or even `.*x` on megabytes of output) can freeze the whole gateway. Patterns are
+# therefore limited to a subset without nested repeats or back-references, and matched only against
+# the end of the output, where a prompt is.
+EXPECT_TAIL = 512
+EXPECT_MAX_UNBOUNDED = 2
+
+
+def compile_expect(pattern: str) -> re.Pattern:
+    """Compile an agent's `expect` pattern, or raise ValueError if it is outside the safe subset."""
+    from re import _constants as c, _parser as sre  # noqa: PLC0415 - stdlib internals, stable since 3.11
+
+    try:
+        compiled = re.compile(pattern)
+        parsed = sre.parse(pattern)
+    except re.error as exc:
+        raise ValueError(f"expect is not a valid regular expression: {exc}") from exc
+    single = {c.LITERAL, c.NOT_LITERAL, c.IN, c.ANY}
+    unbounded = 0
+
+    def walk(items) -> None:
+        nonlocal unbounded
+        for op, av in items:
+            if op in single or op is c.AT:
+                continue
+            if op is c.SUBPATTERN:
+                walk(av[-1])
+            elif op is c.BRANCH:
+                for alt in av[1]:
+                    walk(alt)
+            elif op in (c.MAX_REPEAT, c.MIN_REPEAT):
+                lo, hi, body = av
+                if hi == c.MAXREPEAT:
+                    unbounded += 1
+                elif hi > 100:
+                    raise ValueError("expect: repeat counts above 100 are not supported")
+                if len(body) == 1 and body[0][0] in single:
+                    continue
+                if hi <= 1:  # an optional group: `(yes|no)?`
+                    walk(body)
+                    continue
+                raise ValueError("expect: a repeated group (like `(ab)+`) is not supported; "
+                                 "repeat single characters or classes only")
+            else:
+                raise ValueError("expect: look-arounds, back-references and atomic groups are not supported")
+
+    walk(parsed)
+    if unbounded > EXPECT_MAX_UNBOUNDED:
+        raise ValueError(f"expect: at most {EXPECT_MAX_UNBOUNDED} unbounded repeats (`*`, `+`, `{{n,}}`)")
+    return compiled
+
 
 @dataclass
 class ExecResult:
@@ -172,46 +223,61 @@ class SessionPool:
         self.transcript_bytes = transcript_bytes  # in-memory cap per session
         self._sessions: dict[tuple, _Session] = {}
         self._lock = threading.Lock()
+        self._key_locks: dict[tuple, threading.Lock] = {}  # one caller at a time opens/replaces a key's session
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
-    def acquire(self, key: tuple, device: dict, connect: Callable[[Transcript], object],
-                alive: Callable[[object], bool], mode: str) -> tuple[_Session, bool]:
-        """Return (session, reused) with the session's lock held; caller must call release()."""
+    def _key_lock(self, key: tuple) -> threading.Lock:
         with self._lock:
-            session = self._sessions.get(key)
-            stale = None
-            if session and session.device_version != device.get("updated_at"):
-                stale = self._sessions.pop(key)  # device edited: credentials or host may have changed
-                session = None
-            evicted = self._evict_one() if session is None and len(self._sessions) >= self.max_sessions else None
-        if stale is not None:
-            self._close(key, stale)
-        if evicted is not None:
-            self._close(*evicted)
-        if session is not None:
-            if session.human_control:
-                raise HumanInControl()
-            session.lock.acquire()
-            if session.human_control:  # taken over while we waited
-                session.lock.release()
-                raise HumanInControl()
-            if alive(session.conn):
-                session.last_used = time.monotonic()
-                return session, True
-            session.lock.release()
-            self.drop(key)
-        transcript = Transcript(self.transcript_bytes)
-        transcript.write(f"### {_now()} session opened: {device['id']} ({device['host']}:{device['port']}), "
-                         f"mode {mode}\n".encode())
-        session = _Session(connect(transcript), mode, device.get("updated_at"), transcript)
+            return self._key_locks.setdefault(key, threading.Lock())
+
+    @staticmethod
+    def _take(session: _Session) -> None:
+        """Wait for a session's lock, unless an administrator holds the session."""
+        if session.human_control:
+            raise HumanInControl()
         session.lock.acquire()
+        if session.human_control:  # taken over while we waited
+            session.lock.release()
+            raise HumanInControl()
+
+    def acquire(self, key: tuple, device: dict, connect: Callable[[Transcript], object],
+                alive: Callable[[object], bool], mode: str, reset: bool = False) -> tuple[_Session, bool]:
+        """Return (session, reused) with the session's lock held; caller must call release().
+        `reset`: close the existing session first (once whoever is using it has finished)."""
+        with self._key_lock(key):  # two simultaneous first calls must not each open (and close) one
+            with self._lock:
+                session = self._sessions.get(key)
+            if session is not None:
+                self._take(session)  # a session in use is never closed under its user
+                stale = session.device_version != device.get("updated_at")  # credentials or host may have changed
+                if not reset and not stale and alive(session.conn):
+                    session.last_used = time.monotonic()
+                    return session, True
+                self._remove(key, session)
+                session.lock.release()
+            with self._lock:
+                evicted = self._evict_one() if len(self._sessions) >= self.max_sessions else None
+            if evicted is not None:
+                self._close(*evicted)
+            transcript = Transcript(self.transcript_bytes)
+            transcript.write(f"### {_now()} session opened: {device['id']} ({device['host']}:{device['port']}), "
+                             f"mode {mode}\n".encode())
+            session = _Session(connect(transcript), mode, device.get("updated_at"), transcript)
+            session.lock.acquire()
+            with self._lock:
+                self._sessions[key] = session
+            return session, False
+
+    def _remove(self, key: tuple, session: _Session) -> None:
+        """Close `session` if it is still the one registered under `key`."""
         with self._lock:
-            old = self._sessions.pop(key, None)
-            self._sessions[key] = session
-        if old:
-            self._close(key, old)
-        return session, False
+            if self._sessions.get(key) is session:
+                del self._sessions[key]
+            else:
+                session = None
+        if session is not None:
+            self._close(key, session)
 
     @staticmethod
     def release(session: _Session) -> None:
@@ -372,8 +438,6 @@ class SSHExecutor:
         if current is not None and current.agent_attached:
             return ExecResult(False, "", "Your terminal (cgw term) is attached to this session; detach it first, "
                               "or use the terminal", "terminal_attached", mode=mode)
-        if reset:
-            self.pool.drop(key)
         if mode == "exec":
             connect = lambda t: self._paramiko_connect(device, secrets, min(timeout, 30))  # noqa: E731
             alive = _paramiko_alive
@@ -381,7 +445,7 @@ class SSHExecutor:
             connect = lambda t: self._netmiko_connect(device, secrets, min(timeout, 30), driver, t)  # noqa: E731
             alive = _netmiko_alive
         try:
-            session, reused = self.pool.acquire(key, device, connect, alive, mode)
+            session, reused = self.pool.acquire(key, device, connect, alive, mode, reset=reset)
         except HumanInControl:
             return _human_in_control(mode)
         except Exception as exc:  # noqa: BLE001 - connection/login failure
@@ -410,11 +474,13 @@ class SSHExecutor:
         except Exception as exc:  # noqa: BLE001 - session is suspect: discard it
             session.transcript.write(f"\n### error: {type(exc).__name__}\n".encode())
             self.pool.release(session)
-            self.pool.drop(key)
+            self.pool._remove(key, session)
             return ExecResult(False, "", scrub_output(f"{type(exc).__name__}: {exc}", secrets), _classify(exc),
                               mode=mode, session_reused=reused)
         self.pool.release(session)
         result.output = scrub_output(result.output, secrets)
+        if result.error:
+            result.error = scrub_output(result.error, secrets)  # stderr: `cmd 1>&2` must not reveal a secret
         result.mode, result.session_reused = mode, reused
         return result
 
@@ -442,8 +508,10 @@ class SSHExecutor:
         try:
             if device.get("platform"):
                 conn = self._netmiko_connect(device, secrets, timeout, device["platform"])
-                prompt = conn.find_prompt()
-                conn.disconnect()
+                try:
+                    prompt = conn.find_prompt()
+                finally:
+                    conn.disconnect()
                 return ExecResult(True, f"Connected; prompt {prompt!r}")
             self._paramiko_connect(device, secrets, timeout).close()
             return ExecResult(True, "Connected and authenticated")
@@ -550,12 +618,16 @@ class SSHExecutor:
                 conn = ConnectHandler(**kwargs, ssh_strict=True, alt_host_keys=True, alt_key_file=known_hosts)
             finally:
                 os.unlink(known_hosts)
-        if device.get("use_enable") and secrets.get("enable_password"):
-            conn.enable()
-        if driver == "linux" and fixed_prompt:
-            # A fixed prompt, so `cd` (which changes the default bash prompt) cannot confuse prompt detection.
-            conn.send_command_timing(SHELL_SETUP.format(tag=_secrets.token_hex(3)), strip_prompt=False)
-            conn.set_base_prompt()
+        try:
+            if device.get("use_enable") and secrets.get("enable_password"):
+                conn.enable()
+            if driver == "linux" and fixed_prompt:
+                # A fixed prompt, so `cd` (which changes the default bash prompt) cannot confuse prompt detection.
+                conn.send_command_timing(SHELL_SETUP.format(tag=_secrets.token_hex(3)), strip_prompt=False)
+                conn.set_base_prompt()
+        except BaseException:
+            conn.disconnect()  # logged in already: don't leave the device's login line (VTY) occupied
+            raise
         return conn
 
     @staticmethod
@@ -575,6 +647,32 @@ class SSHExecutor:
                 continue
         return False
 
+    def _send_expect(self, conn, command: str, pattern: re.Pattern, timeout: int) -> str:
+        """Send a command and read until `pattern` matches the end of the output (not Netmiko's
+        send_command, which searches all of the output with the pattern on every read)."""
+        conn.write_channel(command.rstrip() + conn.RETURN)
+        buf, deadline = "", time.monotonic() + timeout
+        while True:
+            data = conn.read_channel().replace("\x00", "")  # Netmiko's keep-alive NUL
+            if data:
+                buf += data
+                if len(buf) > 2 * self.max_bytes:
+                    buf = buf[-self.max_bytes:]
+                echo = buf.find(command.strip()) if command.strip() else -1
+                after = buf[echo + len(command.strip()):] if echo >= 0 else buf  # not the echoed command
+                if pattern.search(after[-EXPECT_TAIL:]):
+                    break
+            elif time.monotonic() > deadline:
+                from netmiko.exceptions import ReadTimeout
+                raise ReadTimeout(f"Pattern not detected: {pattern.pattern!r} within {timeout}s")
+            else:
+                time.sleep(0.05)
+        sanitize = getattr(conn, "_sanitize_output", None)
+        if sanitize is not None:  # strip the echoed command, as send_command does
+            return sanitize(buf, strip_command=True, command_string=command.rstrip() + conn.RETURN,
+                            strip_prompt=False)
+        return buf
+
     def _send(self, session: _Session, command: str, timeout: int, expect: str | None) -> ExecResult:
         conn = session.conn
         # Answering a pending prompt: don't let Netmiko probe the prompt first (it would send an
@@ -582,8 +680,7 @@ class SSHExecutor:
         kwargs = {"auto_find_prompt": False} if session.at_custom_prompt else {}
         if expect:
             # Stop at a custom prompt (e.g. "[y/n]" or "Password:"); the next call can answer it.
-            output = conn.send_command(command, expect_string=expect, read_timeout=timeout, strip_prompt=False,
-                                       **kwargs)
+            output = self._send_expect(conn, command, compile_expect(expect), timeout)
         else:
             output = conn.send_command(command, expect_string=_prompt_pattern(conn), read_timeout=timeout, **kwargs)
         session.at_custom_prompt = bool(expect)

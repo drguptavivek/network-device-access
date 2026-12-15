@@ -146,8 +146,19 @@ class FakeNetmiko:
 
     def write_channel(self, data):  # a careless device that echoes even passwords
         self.typed = getattr(self, "typed", []) + [data]
+        asked = getattr(self, "asked", False)  # answering a question: no prompt before the echo
         if self.kwargs.get("session_log") is not None:
-            self.kwargs["session_log"].write(data.encode())
+            self.kwargs["session_log"].write((data if asked else f"core-sw-01# {data}").encode())
+        # the question a command asks (read by read_channel)
+        self.pending = data + ("Password: " if data.strip() == "enable" else "Overwrite? [y/n] ")
+
+    def read_channel(self):  # the echoed command, then the question
+        out, self.pending = getattr(self, "pending", ""), ""
+        if out:
+            self.asked = True
+            if self.kwargs.get("session_log") is not None:
+                self.kwargs["session_log"].write(out.split("\n", 1)[-1].encode())
+        return out
 
     def read_channel_timing(self, last_read=2.0, read_timeout=120.0):
         out = "Password accepted\r\ncore-sw-01# "
@@ -241,9 +252,10 @@ def test_cli_state_expect_and_shell_mode(client, admin, monkeypatch):
     body = run(client, token, "core-sw-01", command="copy running-config tftp://x", expect=r"\[y/n\]")
     conn = FakeNetmiko.instances[-1]
     assert len(FakeNetmiko.instances) == n + 1 and body["session_reused"] and body["mode"] == "cli"
-    assert conn.sent == [("show vlan", ssh_mod._prompt_pattern(conn)), ("copy running-config tftp://x", r"\[y/n\]")]
+    assert conn.sent == [("show vlan", ssh_mod._prompt_pattern(conn))]
+    assert conn.typed == ["copy running-config tftp://x\n"] and "[y/n]" in body["output"]
     run(client, token, "core-sw-01", command="n")  # the answer goes straight to the waiting prompt
-    assert conn.probes == [True, True, False]
+    assert conn.probes == [True, False]
     shell = run(client, token, "esx01", command="cd /var/log", shell=True)
     assert shell["mode"] == "shell" and FakeNetmiko.instances[-1].kwargs["device_type"] == "linux"
     assert FakeNetmiko.instances[-1].timing[0].startswith("export PS1=")  # fixed prompt survives `cd`
@@ -336,7 +348,7 @@ def test_admin_answers_password_prompt_hidden_from_agent(client, admin, app, mon
     r = client.post(f"/admin/sessions/{sid}/input", data={"csrf": admin, "secret": "Hunter2-Enable!"})
     assert "Sent." in r.text and 'id="secret-input"' in r.text
     conn = FakeNetmiko.instances[-1]
-    assert conn.typed == ["Hunter2-Enable!\n"]  # really typed into the device session
+    assert conn.typed == ["enable\n", "Hunter2-Enable!\n"]  # really typed into the device session
     session = next(s for _, s in app.state.ssh.pool.all())
     assert session.at_custom_prompt is False  # back at the normal prompt
 

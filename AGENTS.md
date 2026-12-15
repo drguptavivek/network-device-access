@@ -79,7 +79,9 @@ state carries over. `session_reused` in the response says whether the session wa
   `cd` and variables carry over between calls. Without it, each command runs in a fresh exec channel,
   which returns a proper `exit_code`. Network devices always use a persistent CLI session.
 * `expect`: a regex for a prompt to stop at instead of the normal command prompt, e.g. `"\\[y/n\\]"` or
-  `"Password:"`. Your **next** call's `command` is sent as the answer.
+  `"Password:"`. Your **next** call's `command` is sent as the answer. It is matched against the last 512
+  characters of output, and must be simple: repeat single characters or classes only (`\\s*`, `[yn]+`, not
+  `(ab)+`), at most two unbounded repeats, no back-references or look-arounds. Others get HTTP 422.
 * `reset: true`: close your session to this device and start a fresh one first.
 * Quoting works as in a normal shell: `'`, `"`, `$`, `:`, `!`, `\`, `|` and unicode are passed through
   unchanged (`!` is never history expansion, and pagers are off, so `systemctl status` and `git log`
@@ -94,7 +96,8 @@ state carries over. `session_reused` in the response says whether the session wa
 * `protocol`: optional; `ssh` or `winrm`. The default is the device's first shell protocol (WinRM for
   Windows and Hyper-V, SSH otherwise).
 * Network devices run through Netmiko, which handles prompts and paging. The gateway never enters
-  configuration mode.
+  configuration mode by itself, and it does not filter SSH or WinRM commands: what the device account may
+  do is the real limit. Stay read-only (see Rules).
 * `parse` (Cisco IOS/IOS-XE/NX-OS/IOS-XR/ASA only): also return Cisco Genie's structured parse of the
   output as `parsed`. If the command has no parser, or the parsers aren't installed on the gateway,
   `parsed` is `null` and `parse_error` says why. The raw `output` is always returned.
@@ -207,8 +210,10 @@ Over HTTP: `/execute` with `{"protocol": "pvesh", "command": "get /nodes --outpu
   token's Proxmox role doesn't allow that call: report it, don't retry.
 * `sudo: a password is required` in the output (SSH) means the node itself doesn't let the gateway's account run
   that pvesh command. That is the node's policy: report it, don't retry.
-* Never available: login tickets, passwords, API tokens, two-factor settings, console proxies and
-  `/nodes/{node}/execute` (`error_type: "refused"`).
+* Never available: login tickets, passwords, API tokens, two-factor settings, console proxies,
+  `/nodes/{node}/execute`, the guest agent's file and exec calls (`agent/file-read`, `agent/exec`, …), the
+  QEMU `monitor` and `sendkey`, backup `file-restore` and `/cluster/acme/plugins` (`error_type: "refused"`).
+  Nothing under `/access` can be changed (users, ACLs, realms), even when changes are allowed.
 
 ### `/request`
 
