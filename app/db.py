@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -69,19 +70,29 @@ def now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
+def _private_files(path: Path) -> None:
+    """Only the gateway's own user may read its data: transcripts, the audit log and the encrypted
+    vault. The directory may already exist (e.g. created by an installer with mode 755), and
+    SQLite's -wal/-shm files hold the same data as the database."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(path.parent, 0o700)
+    if not path.exists():  # created 0600 before SQLite opens it; SQLite gives -wal/-shm the same mode
+        os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
+    for f in (path, *(path.with_name(path.name + s) for s in ("-wal", "-shm", "-journal"))):
+        if f.exists():
+            os.chmod(f, 0o600)
+
+
 class Database:
     def __init__(self, path: Path):
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _private_files(path)
         self.path = path
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(SCHEMA)
-        try:
-            path.chmod(0o600)
-        except OSError:
-            pass
+        _private_files(path)  # the -wal and -shm files now exist too
 
     @contextmanager
     def _cursor(self):

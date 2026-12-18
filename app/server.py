@@ -172,14 +172,22 @@ def create_app(settings: Settings | None = None, http_transport: httpx.BaseTrans
     # --- middleware ------------------------------------------------------------------------
     @app.middleware("http")
     async def security(request: Request, call_next):
-        # Cross-site form posts (e.g. a malicious page trying to run first-time setup).
-        origin = request.headers.get("origin")
-        if request.method == "POST" and origin and origin != "null":
-            if urlsplit(origin).netloc != request.headers.get("host"):
+        # Cross-origin form posts (e.g. a malicious page trying to run first-time setup, which has no CSRF
+        # token). Browsers send Origin on every POST; "null" (a sandboxed iframe, a data: page) is not ours.
+        # Sec-Fetch-Site "same-site" covers other ports on 127.0.0.1 too: only our own pages may post.
+        # Clients that are not browsers (agents, cgw) send neither header.
+        if request.method == "POST":
+            origin = request.headers.get("origin")
+            site = request.headers.get("sec-fetch-site")
+            if (site in ("cross-site", "same-site")
+                    or (origin is not None and (origin == "null"
+                                                or urlsplit(origin).netloc != request.headers.get("host")))):
                 return JSONResponse({"detail": "Cross-origin request refused"}, status_code=403)
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Referrer-Policy"] = "no-referrer"
+        # same-origin, not no-referrer: under no-referrer browsers send `Origin: null` on our own form posts,
+        # which would be indistinguishable from a sandboxed attacker page. Other sites still get no Referer.
+        response.headers["Referrer-Policy"] = "same-origin"
         if not request.url.path.startswith("/static"):
             response.headers["Cache-Control"] = "no-store"
         if not request.url.path.startswith("/api"):

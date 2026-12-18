@@ -234,3 +234,52 @@ def test_token_for_deleted_device_is_refused_not_widened(client, admin, app):
 def test_empty_device_list_allows_no_device(app, admin):
     _raw, token = app.state.vault.create_token("x", 10, [])
     assert token.device_ids == frozenset() and not token.allows("any")
+
+
+# --- first-run setup from another page; data file permissions ----------------------------------------
+
+SETUP = {"passphrase": "correct horse battery staple", "confirm": "correct horse battery staple"}
+
+
+@pytest.mark.parametrize("headers", [
+    {"origin": "null"},                                        # sandboxed iframe or data: page
+    {"origin": "http://evil.example"},
+    {"origin": "http://testserver:9000"},                      # another local port
+    {"sec-fetch-site": "cross-site"},
+    {"sec-fetch-site": "same-site"},                           # e.g. 127.0.0.1:9000 posting to :8000
+])
+def test_setup_refused_from_other_pages(client, app, headers):
+    r = client.post("/setup", data=SETUP, headers=headers, follow_redirects=False)
+    assert r.status_code == 403
+    assert not app.state.vault.initialized
+
+
+def test_setup_from_own_page_still_works(client, app):
+    r = client.post("/setup", data=SETUP, follow_redirects=False,
+                    headers={"origin": "http://testserver", "sec-fetch-site": "same-origin"})
+    assert r.status_code == 303 and app.state.vault.initialized
+    # our pages ask browsers to send their real Origin on form posts (no-referrer would make it "null")
+    assert client.get("/setup").headers["referrer-policy"] == "same-origin"
+
+
+def test_data_files_private_even_in_existing_open_directory(tmp_path):
+    import os
+    import sqlite3
+    import stat
+
+    from app.db import Database
+
+    data = tmp_path / "data"
+    data.mkdir(mode=0o755)
+    old = sqlite3.connect(data / "gateway.db")  # left world-readable by an earlier version
+    old.execute("PRAGMA journal_mode=WAL")
+    old.close()
+    os.chmod(data / "gateway.db", 0o644)
+    os.chmod(data, 0o755)
+    db = Database(data / "gateway.db")
+    db.set_meta("k", b"v")  # with the connection open, the -wal and -shm files exist
+    mode = lambda p: stat.S_IMODE(p.stat().st_mode)  # noqa: E731
+    assert mode(data) == 0o700
+    files = [p for p in data.iterdir() if p.name.startswith("gateway.db")]
+    assert {p.name for p in files} >= {"gateway.db", "gateway.db-wal", "gateway.db-shm"}
+    assert all(mode(p) == 0o600 for p in files), {p.name: oct(mode(p)) for p in files}
